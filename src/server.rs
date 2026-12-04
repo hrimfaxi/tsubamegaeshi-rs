@@ -1409,30 +1409,25 @@ impl DnsServer {
 
     /// 如果响应成功，则写入缓存并执行 mark_sites
     async fn cache_and_mark_if_ok(&self, resp: &[u8], domain: &str, qtype: u16) {
-        if let Ok(msg) = Message::from_vec(resp)
-            && msg.response_code() == ResponseCode::NoError
-        {
-            let ips = extract_answer_ips(resp).ok();
-            if let Some(cache) = &self.cache
-                && let Some(ttl) = response_cache_ttl(&msg)
-            {
-                cache.put_with_ttl(domain, qtype, resp, ttl).await;
-            }
-            self.apply_mark_sites_inner(resp, domain, ips).await;
+        if let Ok(msg) = Message::from_vec(resp) {
+            self.cache_and_mark_if_ok_msg(&msg, resp, domain, qtype)
+                .await;
         }
     }
 
     /// 同 cache_and_mark_if_ok，但接受已解析的 Message 避免重复解析
     async fn cache_and_mark_if_ok_msg(&self, msg: &Message, resp: &[u8], domain: &str, qtype: u16) {
-        if msg.response_code() == ResponseCode::NoError {
-            let ips = extract_answer_ips(resp).ok();
-            if let Some(cache) = &self.cache
-                && let Some(ttl) = response_cache_ttl(msg)
-            {
-                cache.put_with_ttl(domain, qtype, resp, ttl).await;
-            }
-            self.apply_mark_sites_inner(resp, domain, ips).await;
+        if msg.response_code() != ResponseCode::NoError {
+            return;
         }
+
+        let ips = extract_answer_ips(resp).ok();
+        if let Some(cache) = &self.cache
+            && let Some(ttl) = response_cache_ttl(msg)
+        {
+            cache.put_with_ttl(domain, qtype, resp, ttl).await;
+        }
+        self.apply_mark_sites_inner(resp, domain, ips).await;
     }
 }
 
