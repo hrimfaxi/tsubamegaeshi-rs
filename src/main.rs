@@ -33,7 +33,11 @@ use server::{DnsServer, bind_listen_socket, parse_hosts, parse_upstreams};
 use task_guard::TaskGuard;
 
 #[derive(Parser)]
-#[command(name = "tsubamegaeshi-rs", about = "燕返 - Lightweight DNS splitter")]
+#[command(
+    name = "tsubamegaeshi-rs",
+    version = env!("CARGO_PKG_VERSION"),
+    about = "燕返 - Lightweight DNS splitter"
+)]
 struct Cli {
     /// 配置文件路径
     #[arg(short = 'c', long, default_value = "config.toml")]
@@ -360,6 +364,15 @@ mod tests {
         fs::write(&path, content).unwrap();
         let path_str = path.to_str().unwrap().to_string();
         (path, path_str)
+    }
+
+    #[test]
+    fn test_cli_version_flag() {
+        let err = Cli::try_parse_from(["tsubamegaeshi-rs", "--version"])
+            .err()
+            .expect("--version 应触发 DisplayVersion");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(err.to_string().contains(env!("CARGO_PKG_VERSION")));
     }
 
     // ========== load_ip_set ==========
