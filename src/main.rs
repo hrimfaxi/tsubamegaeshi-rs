@@ -52,19 +52,19 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("Failed to read config file: {}", cli.config))?;
 
-    let config: Config = toml::from_str(&config_str).context("Invalid config.toml")?;
+    let raw: toml::Value = toml::from_str(&config_str).context("Invalid config.toml")?;
+    // tracing 此时还没初始化，先收集，初始化后再告警
+    let unknown_keys: Vec<String> = raw
+        .as_table()
+        .map(Config::unknown_keys)
+        .unwrap_or_default()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let config: Config = raw.try_into().context("Invalid config.toml")?;
 
     config.validate()?;
-
-    if cli.check {
-        print!(
-            "{}",
-            toml::to_string_pretty(&config).expect("failed to serialize config")
-        );
-        return Ok(());
-    }
-
-    let task_guard = Arc::new(TaskGuard::new());
 
     let base = config
         .log_level
@@ -77,7 +77,26 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(env_filter)
         .with_target(false)
         .without_time()
+        // 日志走 stderr：stdout 只留给 --check 的 TOML 输出，避免 warn 混进配置
+        .with_writer(std::io::stderr)
         .init();
+
+    for key in &unknown_keys {
+        warn!(
+            "config: unknown key '{}' ignored (typo?), see config reference for valid keys",
+            key
+        );
+    }
+
+    if cli.check {
+        print!(
+            "{}",
+            toml::to_string_pretty(&config).expect("failed to serialize config")
+        );
+        return Ok(());
+    }
+
+    let task_guard = Arc::new(TaskGuard::new());
 
     let listen_text = config.listen.clone();
 

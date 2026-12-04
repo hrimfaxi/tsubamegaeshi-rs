@@ -146,6 +146,48 @@ fn default_query_timeout_sec() -> u64 {
 }
 
 impl Config {
+    /// TOML 顶层接受的全部键，与结构体字段一一对应
+    /// （由 `test_known_keys_cover_all_config_fields` 保证同步）。
+    ///
+    /// 只用于对拼错的键打 warn，不用于拒绝解析：一个拼写错误不该让
+    /// 路由器上的 DNS 起不来，但也不能一声不响地忽略。
+    pub const KNOWN_KEYS: &'static [&'static str] = &[
+        "listen",
+        "special_suffixes",
+        "special_upstream",
+        "domestic_upstream",
+        "foreign_upstream",
+        "mmdb_path",
+        "cache_size",
+        "query_timeout_sec",
+        "enable_ipv6_aaaa",
+        "log_level",
+        "gfwlist_path",
+        "gfbloom_fp_rate",
+        "force_foreign_domains",
+        "force_domestic_domains",
+        "hosts",
+        "marksite",
+        "adblock_path",
+        "adblock_fp_rate",
+        "domestic_countries",
+        "ipv4_list",
+        "ipv6_list",
+        "max_polluted_packets",
+        "trust_domestic_nodata_reply",
+        "max_in_flight",
+    ];
+
+    /// 返回 table 中本程序不认识的顶层键（通常是拼写错误）。
+    /// 只查顶层：`hosts.ipv4` / `marksite` 下的键是用户自定义的域名与表名。
+    pub fn unknown_keys(table: &toml::Table) -> Vec<&str> {
+        table
+            .keys()
+            .map(String::as_str)
+            .filter(|key| !Self::KNOWN_KEYS.contains(key))
+            .collect()
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.max_in_flight == 0 {
             bail!("max_in_flight must be > 0");
@@ -552,5 +594,93 @@ mod tests {
     #[test]
     fn test_validate_baseline_ok() {
         assert!(valid_config().validate().is_ok());
+    }
+
+    // ========== unknown_keys：拼错的键只告警、不拒绝启动 ==========
+
+    /// 所有可选字段都填 Some，使 toml::to_string 输出全部键；
+    /// 用于校验 KNOWN_KEYS 与结构体字段没有漂移。
+    ///
+    /// 必须写成完整的结构体字面量（不能用 `..valid_config()`）：给 Config 加字段时
+    /// 这里会编译失败，强制作者把新字段设成 Some 并登记进 KNOWN_KEYS。
+    /// 若新字段写成 None，序列化会跳过它，同步测试就看不见了。
+    fn all_fields_config() -> Config {
+        Config {
+            listen: "0.0.0.0:53".to_string(),
+            special_suffixes: Some(vec![".lan".to_string()]),
+            special_upstream: Some(OneOrMany(vec!["127.0.0.1:5354".to_string()])),
+            domestic_upstream: OneOrMany(vec!["127.0.0.1:53".to_string()]),
+            foreign_upstream: OneOrMany(vec!["127.0.0.1:53".to_string()]),
+            mmdb_path: "/dev/null".to_string(),
+            cache_size: 100,
+            query_timeout_sec: 5,
+            enable_ipv6_aaaa: true,
+            log_level: Some("info".to_string()),
+            gfwlist_path: Some("/etc/tsubamegaeshi-rs/gfwlist.txt".to_string()),
+            gfbloom_fp_rate: Some(0.001),
+            force_foreign_domains: Some(vec!["syncthing.net".to_string()]),
+            force_domestic_domains: Some(vec!["miui.com".to_string()]),
+            hosts: Some(HostsTables {
+                ipv4: Some(HashMap::from([(
+                    "example.com".to_string(),
+                    OneOrMany(vec!["1.2.3.4".to_string()]),
+                )])),
+                ipv6: Some(HashMap::from([(
+                    "example.com".to_string(),
+                    OneOrMany(vec!["::1".to_string()]),
+                )])),
+            }),
+            marksite: Some(HashMap::from([(
+                "youtube".to_string(),
+                vec!["googlevideo.com".to_string()],
+            )])),
+            adblock_path: Some("/etc/tsubamegaeshi-rs/adblock.txt".to_string()),
+            adblock_fp_rate: Some(0.001),
+            domestic_countries: default_domestic_countries(),
+            ipv4_list: default_ipv4_list_path(),
+            ipv6_list: default_ipv6_list_path(),
+            max_polluted_packets: default_max_polluted_packets(),
+            trust_domestic_nodata_reply: false,
+            max_in_flight: default_max_in_flight(),
+        }
+    }
+
+    #[test]
+    fn test_unknown_keys_reports_typo() {
+        let toml_str = r#"
+            listen = "0.0.0.0:53"
+            domestic_upstream = "223.5.5.5"
+            foreign_upstream = "8.8.8.8"
+            mmdb_path = "/dev/null"
+            cache_size = 100
+            enable_ipv6_aaaa = true
+            gfwlist_pathh = "/etc/tsubamegaeshi-rs/gfwlist.txt"
+        "#;
+        let raw: toml::Table = toml::from_str(toml_str).unwrap();
+        assert_eq!(Config::unknown_keys(&raw), vec!["gfwlist_pathh"]);
+
+        // 未知键不阻止解析：服务照常启动，只是该键被忽略
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.gfwlist_path, None);
+    }
+
+    #[test]
+    fn test_unknown_keys_empty_for_valid_config() {
+        let text = toml::to_string(&all_fields_config()).unwrap();
+        let raw: toml::Table = toml::from_str(&text).unwrap();
+        assert_eq!(Config::unknown_keys(&raw), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn test_known_keys_cover_all_config_fields() {
+        // 给 Config 加字段却忘了加进 KNOWN_KEYS（或反之）时，这里会失败
+        let text = toml::to_string(&all_fields_config()).unwrap();
+        let raw: toml::Table = toml::from_str(&text).unwrap();
+        let mut fields: Vec<&str> = raw.keys().map(String::as_str).collect();
+        let mut known: Vec<&str> = Config::KNOWN_KEYS.to_vec();
+        fields.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(fields, known);
     }
 }
