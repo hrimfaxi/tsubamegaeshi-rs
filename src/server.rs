@@ -563,7 +563,7 @@ impl DnsServer {
             .forward_to_upstream_and_get(ctx.request, ctx.query_msg, upstreams, &ctx.src)
             .await;
 
-        debug_print_first_ip(&resp, tag, ctx.clean_domain, upstreams, None);
+        debug_print_first_ip(&resp, tag, ctx.clean_domain, upstreams);
 
         self.apply_mark_sites(&resp, ctx.clean_domain).await;
 
@@ -591,7 +591,7 @@ impl DnsServer {
             )
             .await;
 
-        debug_print_first_ip(&resp, tag, ctx.clean_domain, upstreams, None);
+        debug_print_first_ip(&resp, tag, ctx.clean_domain, upstreams);
 
         // 只有 NoError 的响应才缓存和打标
         self.cache_and_mark_if_ok(&resp, ctx.clean_domain, ctx.kind.cache_qtype())
@@ -941,13 +941,7 @@ impl DnsServer {
             (resp, ctx.kind.foreign_tag(), &self.foreign_upstream)
         };
 
-        debug_print_first_ip(
-            &final_resp,
-            chosen_tag,
-            ctx.clean_domain,
-            chosen_upstream,
-            None,
-        );
+        debug_print_first_ip(&final_resp, chosen_tag, ctx.clean_domain, chosen_upstream);
 
         let _ = self.socket.send_to(&final_resp, ctx.src).await;
         final_resp
@@ -1388,16 +1382,14 @@ pub fn parse_hosts<A: Clone + FromStr<Err = std::net::AddrParseError> + Eq + std
     map.iter()
         .map(|(k, v)| {
             let mut seen = HashSet::new();
-            let addrs: Vec<A> = v
-                .clone()
-                .into_vec()
-                .into_iter()
-                .map(|s| {
-                    s.parse::<A>()
-                        .unwrap_or_else(|e| panic!("invalid IP for {k}: {e}"))
-                })
-                .filter(|addr| seen.insert(addr.clone()))
-                .collect();
+            let addrs: Vec<A> =
+                v.0.iter()
+                    .map(|s| {
+                        s.parse::<A>()
+                            .unwrap_or_else(|e| panic!("invalid IP for {k}: {e}"))
+                    })
+                    .filter(|addr| seen.insert(addr.clone()))
+                    .collect();
 
             (canonical_domain(k), addrs)
         })

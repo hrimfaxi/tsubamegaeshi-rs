@@ -41,7 +41,6 @@ impl PollutionChecker {
     }
 
     /// 检查单个 IPv4 是否在污染列表中
-    #[allow(dead_code)]
     pub fn is_ipv4_polluted(&self, ip: &Ipv4Addr) -> bool {
         self.v4.contains(ip)
     }

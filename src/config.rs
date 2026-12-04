@@ -24,12 +24,6 @@ use std::fmt;
 #[derive(Clone, Debug, Serialize)]
 pub struct OneOrMany(pub Vec<String>);
 
-impl OneOrMany {
-    pub fn into_vec(self) -> Vec<String> {
-        self.0
-    }
-}
-
 impl<'de> Deserialize<'de> for OneOrMany {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct OneOrManyVisitor;

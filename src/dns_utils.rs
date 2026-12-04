@@ -239,20 +239,12 @@ pub fn debug_print_first_ip(
     tag: &str,
     domain: &str,
     upstreams: &[std::net::SocketAddr],
-    precomputed_ips: Option<&[std::net::IpAddr]>,
 ) {
     if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
     // 统一从原始字节提取所有 IP（A/AAAA/HTTPS hints），取第一个打印
-    let ips;
-    let ip_list = match precomputed_ips {
-        Some(p) => p,
-        None => {
-            ips = extract_answer_ips(resp).unwrap_or_default();
-            &ips
-        }
-    };
+    let ip_list = extract_answer_ips(resp).unwrap_or_default();
 
     let upstreams = format_upstreams(upstreams);
 
