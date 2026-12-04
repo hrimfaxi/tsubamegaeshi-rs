@@ -102,15 +102,20 @@ enum RaceVerdict {
     Usable,
     /// 与请求对得上、但 RCODE 为 SERVFAIL / REFUSED：该上游自身有问题
     SoftFailure,
-    /// 无法解析、不是应答、ID 对不上、问题段（QNAME/QTYPE/QCLASS）与请求不符
+    /// 能收但看不懂（无法解析、不是应答）：无法确认属于本次查询，直接丢弃
     Unusable,
+    /// 与请求无关（ID 或问题段 QNAME/QTYPE/QCLASS 不符）：绝不能转发，
+    /// 也绝不能当兜底——那会把别的域名的答案缓存到本次查询名下
+    Irrelevant,
 }
 
 /// 判定上游应答是否"有资格"赢得竞速。
 ///
 /// 只有完整、可解析、确为应答、且 ID 与问题段（QNAME/QTYPE/QCLASS）都与请求一致的
-/// 报文才算有效应答；SERVFAIL / REFUSED 与各类畸形包都只是兜底候选，不打断其它上游。
-/// 关联性校验先于 RCODE 分类：ID 或问题段对不上的 SERVFAIL 是无关报文，不是软失败。
+/// 报文才算有效应答。SERVFAIL / REFUSED 与请求对得上，只是上游自身失败，可作为兜底；
+/// 其余（解析不了、不是应答、关联性不符）都无法确认属于本次查询，直接丢弃。
+/// 关联性校验先于 RCODE 分类：ID 或问题段对不上的 SERVFAIL 是无关报文（Irrelevant），
+/// 既不是软失败，也不会成为兜底结果。
 fn classify_answer(request: &[u8], resp: &[u8]) -> RaceVerdict {
     let Ok(msg) = Message::from_vec(resp) else {
         return RaceVerdict::Unusable;
@@ -121,22 +126,26 @@ fn classify_answer(request: &[u8], resp: &[u8]) -> RaceVerdict {
     }
 
     if request.len() < 2 || msg.id() != u16::from_be_bytes([request[0], request[1]]) {
-        return RaceVerdict::Unusable;
+        return RaceVerdict::Irrelevant;
     }
 
     // 请求本身解析不出来时不做问题段比对，避免误伤
     if let Ok(req) = Message::from_vec(request) {
-        match (req.queries().first(), msg.queries().first()) {
-            (Some(a), Some(b)) => {
-                if a.query_type() != b.query_type()
-                    || a.query_class() != b.query_class()
-                    || a.name().to_lowercase() != b.name().to_lowercase()
-                {
-                    return RaceVerdict::Unusable;
-                }
+        let req_queries = req.queries();
+        let resp_queries = msg.queries();
+
+        // 数量必须一致：只比首项会放过「首项对得上、后面多带一个问题」的畸形应答
+        if req_queries.len() != resp_queries.len() {
+            return RaceVerdict::Irrelevant;
+        }
+
+        for (a, b) in req_queries.iter().zip(resp_queries) {
+            if a.query_type() != b.query_type()
+                || a.query_class() != b.query_class()
+                || a.name().to_lowercase() != b.name().to_lowercase()
+            {
+                return RaceVerdict::Irrelevant;
             }
-            (Some(_), None) => return RaceVerdict::Unusable,
-            _ => {}
         }
     }
 
@@ -153,9 +162,12 @@ fn classify_answer(request: &[u8], resp: &[u8]) -> RaceVerdict {
 /// 并发竞速：同时轮询多个上游查询 future，第一个返回有效应答（Some）者胜出，
 /// 其余 future 直接丢弃，等于 abort（底层临时 socket 随之关闭）。
 ///
-/// 软失败（SERVFAIL / REFUSED）与畸形包不判胜，继续等其它上游；它们只作为兜底候选，
-/// 只有没有任何上游给出有效应答时才把第一个兜底候选交回客户端（保留上游原始报文），
-/// 一个兜底候选都没有（全部超时/socket 错误）则返回 None。
+/// 软失败（SERVFAIL / REFUSED）不判胜，继续等其它上游，只作为兜底候选：没有任何
+/// 有效应答时把第一个软失败报文交回客户端（保留上游原始 RCODE）。
+///
+/// 无法确认关联性的包（解析不了、不是应答、ID 或问题段对不上）一律丢弃，不参与
+/// 兜底——否则上游故障时客户端会收到一个来路不明的包，而不是明确的 SERVFAIL。
+/// 全部候选都失败时返回 None，由调用方合成 SERVFAIL。
 async fn race_queries<Fut: Future<Output = Option<Vec<u8>>>>(
     request: &[u8],
     candidates: Vec<(SocketAddr, Fut)>,
@@ -179,21 +191,51 @@ async fn race_queries<Fut: Future<Output = Option<Vec<u8>>>>(
                 );
                 return Some(resp);
             }
-            verdict => {
+            // 只有「与本次查询对得上、但上游自己失败」的应答才能兜底：
+            // 转发一个无法确认关联性的包，等于把可能无关的报文交给客户端
+            RaceVerdict::SoftFailure => {
                 debug!(
-                    "race: {} answer unusable ({:?}), still waiting {} other(s)",
+                    "race: {} soft failure, kept as fallback, {} other(s) left",
                     upstream,
-                    verdict,
                     inflight.len()
                 );
                 if fallback.is_none() {
                     fallback = Some(resp);
                 }
             }
+            verdict => {
+                debug!(
+                    "race: {} answer dropped ({:?}), {} other(s) left",
+                    upstream,
+                    verdict,
+                    inflight.len()
+                );
+            }
         }
     }
 
     fallback
+}
+
+/// 并发向多个上游查询，先返回有效应答者胜出。
+///
+/// 单上游也走 `race_queries`：`send_dns_query` 只看事务 ID、不校验问题段，直接用它
+/// 会让「ID 对但答的是别的域名」的报文过关。
+async fn race_dns_query_with(
+    request: &[u8],
+    upstreams: &[SocketAddr],
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    if upstreams.is_empty() {
+        return None;
+    }
+
+    let futures = upstreams
+        .iter()
+        .map(|upstream| (*upstream, send_dns_query(request, upstream, timeout)))
+        .collect();
+
+    race_queries(request, futures).await
 }
 
 /// 向单个上游发一次查询并等待首个应答（不重试）。
@@ -1017,9 +1059,8 @@ impl DnsServer {
             self.domestic_upstream
         );
 
-        let domestic_resp = self
-            .race_dns_query(ctx.request, &self.domestic_upstream)
-            .await;
+        let domestic_resp =
+            race_dns_query_with(ctx.request, &self.domestic_upstream, self.timeout).await;
 
         let use_domestic =
             self.should_use_domestic_response(ctx.kind, ctx.clean_domain, &domestic_resp);
@@ -1101,29 +1142,9 @@ impl DnsServer {
         query: &Message,
         upstreams: &[SocketAddr],
     ) -> Vec<u8> {
-        match self.race_dns_query(request, upstreams).await {
+        match race_dns_query_with(request, upstreams, self.timeout).await {
             Some(resp) => resp,
             None => build_servfail_response(query),
-        }
-    }
-
-    /// 并发向多个上游发送同一查询，先返回有效应答的胜出，其余 future 被丢弃（abort）
-    pub async fn race_dns_query(
-        &self,
-        request: &[u8],
-        upstreams: &[SocketAddr],
-    ) -> Option<Vec<u8>> {
-        match upstreams {
-            [] => None,
-            [single] => send_dns_query(request, single, self.timeout).await,
-            _ => {
-                let futures = upstreams
-                    .iter()
-                    .map(|upstream| (*upstream, send_dns_query(request, upstream, self.timeout)))
-                    .collect();
-
-                race_queries(request, futures).await
-            }
         }
     }
 
@@ -1912,17 +1933,18 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_answer_mismatched_soft_failure_is_unusable() {
+    fn test_classify_answer_mismatched_soft_failure_is_irrelevant() {
         let request = a_query().to_vec().unwrap();
 
-        // 关联性校验先于 RCODE 分类：ID / 问题段对不上的 SERVFAIL 不是"这个上游的软失败"
+        // 关联性校验先于 RCODE 分类：ID / 问题段对不上的 SERVFAIL 不是"这个上游的软失败"，
+        // 而是无关报文——既不判胜，也不能当兜底
         assert_eq!(
             classify_answer(&request, &servfail_wrong_id()),
-            RaceVerdict::Unusable
+            RaceVerdict::Irrelevant
         );
         assert_eq!(
             classify_answer(&request, &servfail_wrong_question()),
-            RaceVerdict::Unusable
+            RaceVerdict::Irrelevant
         );
     }
 
@@ -1945,6 +1967,40 @@ mod tests {
 
         // 不是应答（把请求原样发回来）
         assert_eq!(classify_answer(&request, &request), RaceVerdict::Unusable);
+    }
+
+    /// 与请求无关的报文（ID / 问题段不符）单独归为 Irrelevant：
+    /// 它不会被转发，也不会成为兜底结果
+    #[test]
+    fn test_classify_answer_extra_question_is_irrelevant() {
+        let request = a_query().to_vec().unwrap();
+
+        // 首项与请求完全一致，但应答多带一个问题
+        let mut resp = a_query();
+        resp.set_message_type(MessageType::Response);
+        resp.set_response_code(ResponseCode::NoError);
+        let mut answer = Record::new();
+        answer.set_name(Name::from_ascii("example.com").unwrap());
+        answer.set_record_type(RecordType::A);
+        answer.set_ttl(60);
+        answer.set_data(Some(RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(
+            1, 2, 3, 4,
+        )))));
+        resp.add_answer(answer);
+        resp.add_query(Query::query(
+            Name::from_ascii("evil.example.net").unwrap(),
+            RecordType::A,
+        ));
+
+        assert_eq!(
+            classify_answer(&request, &resp.to_vec().unwrap()),
+            RaceVerdict::Irrelevant
+        );
+    }
+
+    #[test]
+    fn test_classify_answer_irrelevant() {
+        let request = a_query().to_vec().unwrap();
 
         // ID 对不上
         let mut other_id = a_query();
@@ -1954,10 +2010,10 @@ mod tests {
                 &request,
                 &build_a_response(&other_id, Ipv4Addr::new(1, 1, 1, 1), 60)
             ),
-            RaceVerdict::Unusable
+            RaceVerdict::Irrelevant
         );
 
-        // 问题段与请求不符（答的是别的域名/别的类型）
+        // 问题段与请求不符（答的是别的域名）
         let mut other_q = Message::new();
         other_q.set_id(4321);
         other_q.add_query(Query::query(
@@ -1969,9 +2025,10 @@ mod tests {
                 &request,
                 &build_a_response(&other_q, Ipv4Addr::new(1, 1, 1, 1), 60)
             ),
-            RaceVerdict::Unusable
+            RaceVerdict::Irrelevant
         );
 
+        // QTYPE 不符
         let aaaa_answer = build_aaaa_response(
             &aaaa_query(),
             Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111),
@@ -1979,13 +2036,13 @@ mod tests {
         );
         assert_eq!(
             classify_answer(&request, &aaaa_answer),
-            RaceVerdict::Unusable
+            RaceVerdict::Irrelevant
         );
 
-        // 问题段 QCLASS 不符（QNAME/QTYPE 都一致）
+        // QCLASS 不符（QNAME/QTYPE 都一致）
         assert_eq!(
             classify_answer(&request, &wrong_class_answer()),
-            RaceVerdict::Unusable
+            RaceVerdict::Irrelevant
         );
     }
 
@@ -2166,21 +2223,85 @@ mod tests {
         );
     }
 
+    /// 无关报文不能当兜底：单上游（等价于只配一个国内 DNS）回了"ID 对、答的是别的
+    /// 域名"的报文时，必须返回 None 让调用方合成 SERVFAIL，而不是把别人的答案
+    /// 转发给客户端并缓存
+    /// 事务 ID 与 a_query() 一致、但问题段是别的域名的应答
+    fn wrong_question_answer() -> Vec<u8> {
+        let mut q = Message::new();
+        q.set_id(4321);
+        q.add_query(Query::query(
+            Name::from_ascii("evil.example.net").unwrap(),
+            RecordType::A,
+        ));
+        build_a_response(&q, Ipv4Addr::new(6, 6, 6, 6), 60)
+    }
+
+    /// 生产路径直接调用 `race_dns_query_with`（没有只转发 timeout 的包装方法），
+    /// 所以这里覆盖的就是真实入口：只配一个上游时，无关报文也不能被返回。
     #[tokio::test]
-    async fn test_race_queries_all_unusable_returns_fallback_packet() {
+    async fn test_race_dns_query_with_single_upstream_rejects_irrelevant() {
+        let request = a_query().to_vec().unwrap();
+        let upstream =
+            spawn_mock_upstream_raw(vec![(wrong_question_answer(), Duration::ZERO)]).await;
+
+        let resp = race_dns_query_with(&request, &[upstream], Duration::from_secs(1)).await;
+        assert!(resp.is_none(), "单上游的无关报文不能被返回");
+    }
+
+    /// 单上游的正常应答照旧返回（证明上面的拒绝不是「什么都拒」）
+    #[tokio::test]
+    async fn test_race_dns_query_with_single_upstream_returns_valid_answer() {
+        let request = a_query().to_vec().unwrap();
+        let upstream = spawn_mock_upstream(ok_packet(), Duration::ZERO).await;
+
+        let resp = race_dns_query_with(&request, &[upstream], Duration::from_secs(1)).await;
+        let resp = resp.expect("valid answer must be returned");
+        assert_eq!(classify_answer(&request, &resp), RaceVerdict::Usable);
+    }
+
+    #[tokio::test]
+    async fn test_race_queries_irrelevant_packet_is_not_a_fallback() {
+        let request = a_query().to_vec().unwrap();
+        let wrong_question = wrong_question_answer();
+
+        let futs = vec![(
+            addr(1),
+            Box::pin(delayed(wrong_question, Duration::ZERO))
+                as Pin<Box<dyn Future<Output = Option<Vec<u8>>>>>,
+        )];
+
+        assert!(race_queries(&request, futs).await.is_none());
+    }
+
+    /// 解析不了的包也不能兜底：无法确认它属于本次查询
+    #[tokio::test]
+    async fn test_race_queries_unparsable_packet_is_dropped() {
+        let request = a_query().to_vec().unwrap();
+        let garbage = malformed_same_id();
+
+        let futs = vec![(
+            addr(1),
+            Box::pin(delayed(garbage, Duration::ZERO))
+                as Pin<Box<dyn Future<Output = Option<Vec<u8>>>>>,
+        )];
+
+        // 无法确认关联性的包不能兜底：宁可由调用方合成 SERVFAIL
+        assert!(race_queries(&request, futs).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_race_queries_all_unusable_returns_none() {
         let request = a_query().to_vec().unwrap();
         let malformed = malformed_same_id();
 
         let futs: Vec<BoxedQuery> = vec![
-            (
-                addr(1),
-                delayed(malformed.clone(), Duration::from_millis(5)),
-            ),
+            (addr(1), delayed(malformed, Duration::from_millis(5))),
             (addr(2), Box::pin(async { None })),
         ];
 
-        // 没有任何有效应答时，仍把畸形包交回客户端（保持旧的"收到即转发"行为）
-        assert_eq!(race_queries(&request, futs).await, Some(malformed));
+        // 全部候选都无法确认关联性：返回 None，由调用方合成 SERVFAIL
+        assert!(race_queries(&request, futs).await.is_none());
     }
 
     #[tokio::test]
