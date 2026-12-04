@@ -9,7 +9,15 @@ repository = "https://github.com/hrimfaxi/tsubamegaeshi-rs"
 keywords = ["dns", "splitter", "openwrt", "gfw", "geoip"]
 
 [dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = [
+    "rt-multi-thread", # #[tokio::main]、tokio::spawn、spawn_blocking
+    "macros",          # #[tokio::main]、#[tokio::test]、select!
+    "net",             # UdpSocket
+    "time",            # sleep、timeout、timeout_at
+    "fs",              # tokio::fs::read / read_to_string
+    "signal",          # ctrl_c
+    "sync",            # Mutex、Semaphore、oneshot（tokio-util 也依赖它）
+] }
 hickory-proto = "0.24"
 maxminddb = { version = "0.28.1", features = ["simdutf8"] }
 serde = { version = "1", features = ["derive"] }

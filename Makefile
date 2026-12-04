@@ -1,4 +1,4 @@
-.PHONY: all build release clean install test run fmt clippy check
+.PHONY: all build release clean run run-with
 
 all: build
 

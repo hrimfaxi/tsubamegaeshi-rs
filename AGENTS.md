@@ -93,9 +93,15 @@ TOML 配置文件（默认 `config.toml`）。所有字段见 `config.rs`，校�
 - 提交前必须保证 `cargo fmt && cargo clippy && cargo test` 全部通过
 - **绝对禁止** `git commit -A` / `git commit -am`——必须显式 `git add` 指定文件后再提交，避免无关改动混入
 
+## CI
+
+`.github/workflows/release.yml` 在 push master、push `v*` tag、PR 时触发：每个目标平台依次跑
+`cargo fmt --all -- --check`、`cargo clippy -- -D warnings`、`cargo test --release`（少数 MIPS
+目标带 `skip-test`）、`cargo build --release`，然后收集产物；`v*` tag 发布正式 release，
+master 发布 nightly（`latest` tag）。本地提交前跑的那三条命令与 CI 一致。
+
 ## 不存在的内容
 
-- 无 CI 工作流（无 `.github/`）
 - 无集成测试（所有测试为模块内联单元测试）
 - 无 `rustfmt.toml` 或 `clippy.toml`——使用默认配置
 - 无 benchmark
