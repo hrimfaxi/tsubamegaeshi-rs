@@ -159,6 +159,49 @@ fn classify_answer(request: &[u8], resp: &[u8]) -> RaceVerdict {
     RaceVerdict::Usable
 }
 
+/// 国内 A/AAAA 应答的裁决。纯逻辑：不碰 socket / MMDB / 污染表，便于单元测试。
+///
+/// - `NoError` 且应答里没有该类型的记录 → NODATA，是否采用由 `trust_nodata` 决定
+/// - 有该类型记录 → 用 `accept` 判断首个地址是否可接受（污染 / 归属地）
+/// - 其他 RCODE（NXDOMAIN / SERVFAIL …）一律转国外，即便它带了记录
+fn decide_domestic_address(
+    rcode: ResponseCode,
+    has_type_record: bool,
+    first_addr: Option<IpAddr>,
+    trust_nodata: bool,
+    accept: impl Fn(IpAddr) -> bool,
+) -> bool {
+    // NXDOMAIN / SERVFAIL 是权威的否定或上游故障：即便它带了地址也不能采纳
+    if rcode != ResponseCode::NoError {
+        return false;
+    }
+    if !has_type_record {
+        return trust_nodata;
+    }
+    first_addr.is_some_and(accept)
+}
+
+/// 国内 HTTPS 应答的裁决。纯逻辑：不碰 socket / MMDB / 污染表，便于单元测试。
+///
+/// 国内 DNS 普遍不提供 HTTPS(type 65) 记录，对国外域名常回 NXDOMAIN。**不能采纳**：
+/// NXDOMAIN 的语义是「名字不存在」，而按 RFC 2308 §5 客户端/下游解析器可以把否定
+/// 应答缓存到整个名字上，于是同名的 A/AAAA 查询也会被这个缓存判死——代价远大于
+/// 省下的那一次国外查询。所以只有 `NoError` 才可能采纳：
+///
+/// - `NoError` + 无 hints：正常的 NODATA（HTTPS 记录常只带 alpn），保留国内应答
+/// - `NoError` + 有 hints：全部可接受才保留（任一被污染或非国内 → 转国外）
+/// - 其他一切 RCODE（NXDomain / ServFail / Refused / FormErr …）：转国外
+fn decide_domestic_https(
+    rcode: ResponseCode,
+    hints: &[IpAddr],
+    accept: impl Fn(IpAddr) -> bool,
+) -> bool {
+    if rcode != ResponseCode::NoError {
+        return false;
+    }
+    hints.iter().copied().all(accept)
+}
+
 /// 并发竞速：同时轮询多个上游查询 future，第一个返回有效应答（Some）者胜出，
 /// 其余 future 直接丢弃，等于 abort（底层临时 socket 随之关闭）。
 ///
@@ -823,160 +866,102 @@ impl DnsServer {
         None
     }
 
-    pub fn should_use_domestic_a_response(
+    /// A/AAAA 共用：解析国内应答、取出首个该类型地址，交给 `decide_domestic_address`
+    fn should_use_domestic_address_response(
         &self,
         clean_domain: &str,
         domestic_resp: &Option<Vec<u8>>,
+        record_type: RecordType,
+        tag: &str,
     ) -> bool {
-        match domestic_resp {
-            Some(resp_bytes) => {
-                let msg = match Message::from_vec(resp_bytes) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        warn!(
-                            "Failed to parse domestic response for {}: {}",
-                            clean_domain, e
-                        );
-                        return false;
-                    }
-                };
+        let Some(data) = domestic_resp else {
+            debug!("[DOMESTIC-TIMEOUT-{tag}] {clean_domain} -> foreign");
+            return false;
+        };
 
-                // 如果是 NOERROR 且没有任何 A 记录，视为 NODATA
-                if msg.response_code() == ResponseCode::NoError
-                    && !msg
-                        .answers()
-                        .iter()
-                        .any(|rr| rr.record_type() == RecordType::A)
-                {
-                    if self.trust_domestic_nodata_reply {
-                        debug!("[DOMESTIC-NODATA-A] {} trusted, NODATA", clean_domain);
-                        return true;
-                    } else {
-                        debug!(
-                            "[DOMESTIC-NODATA-A] {} not trusted, fallback to foreign",
-                            clean_domain
-                        );
-                        return false;
-                    }
-                }
+        let msg = match Message::from_vec(data) {
+            Ok(m) => m,
+            Err(e) => {
+                warn!("Failed to parse domestic response for {clean_domain}: {e}");
+                return false;
+            }
+        };
 
-                match msg.answers().iter().find_map(|rr| {
-                    if rr.record_type() == RecordType::A {
-                        rr.data().and_then(|d| d.ip_addr())
-                    } else {
-                        None
-                    }
-                }) {
-                    Some(ip) => {
-                        if let IpAddr::V4(v4) = ip {
-                            let v4_polluted = self
-                                .pollution_checker
-                                .as_ref()
-                                .map(|c| c.is_ipv4_polluted(&v4))
-                                .unwrap_or(false);
-                            if v4_polluted {
-                                debug!("[DOMESTIC-POLLUTED] {} {} -> foreign", clean_domain, ip);
-                                return false;
-                            }
-                        }
-                        let is_cn = self.is_domestic_country_ip(ip);
-                        if is_cn {
-                            debug!("[DOMESTIC-KEEP] {} ({} - China)", clean_domain, ip);
-                            true
-                        } else {
-                            debug!(
-                                "[DOMESTIC-REJECT] {} ({} - not China) -> foreign",
-                                clean_domain, ip
-                            );
-                            false
-                        }
-                    }
-                    None => {
-                        // 如果 NOERROR 但无 A 记录的处理已在上面分支，这里应该不会到达，
-                        // 但为安全仍返回 false
-                        debug!("[DOMESTIC-NO-IP] {} -> foreign", clean_domain);
-                        false
-                    }
+        let has_record = msg
+            .answers()
+            .iter()
+            .any(|rr| rr.record_type() == record_type);
+        let first_addr = msg.answers().iter().find_map(|rr| {
+            if rr.record_type() == record_type {
+                rr.data().and_then(|d| d.ip_addr())
+            } else {
+                None
+            }
+        });
+
+        if msg.response_code() != ResponseCode::NoError {
+            debug!(
+                "[DOMESTIC-RCODE-{tag}] {clean_domain} {:?} -> foreign",
+                msg.response_code()
+            );
+        } else if !has_record {
+            debug!(
+                "[DOMESTIC-NODATA-{tag}] {clean_domain} {}",
+                if self.trust_domestic_nodata_reply {
+                    "trusted, NODATA"
+                } else {
+                    "not trusted, fallback to foreign"
                 }
-            }
-            None => {
-                warn!("[DOMESTIC-TIMEOUT] {} -> foreign", clean_domain);
-                false
-            }
+            );
+        } else if first_addr.is_none() {
+            debug!("[DOMESTIC-NO-IP-{tag}] {clean_domain} -> foreign");
         }
+
+        decide_domestic_address(
+            msg.response_code(),
+            has_record,
+            first_addr,
+            self.trust_domestic_nodata_reply,
+            |ip| self.is_acceptable_domestic_addr(ip, clean_domain, record_type, tag),
+        )
     }
 
-    pub fn should_use_domestic_aaaa_response(
+    /// 单个地址是否可接受：先查污染表；A 再查归属地
+    fn is_acceptable_domestic_addr(
         &self,
+        ip: IpAddr,
         clean_domain: &str,
-        domestic_resp: &Option<Vec<u8>>,
+        record_type: RecordType,
+        tag: &str,
     ) -> bool {
-        match domestic_resp {
-            Some(data) => {
-                let msg = match Message::from_vec(data) {
-                    Ok(m) => m,
-                    Err(_) => {
-                        debug!("[DOMESTIC-PARSE-ERR-AAAA] {} -> foreign", clean_domain);
-                        return false;
-                    }
-                };
+        let polluted = match ip {
+            IpAddr::V4(v4) => self
+                .pollution_checker
+                .as_ref()
+                .is_some_and(|c| c.is_ipv4_polluted(&v4)),
+            IpAddr::V6(v6) => self
+                .pollution_checker
+                .as_ref()
+                .is_some_and(|c| c.is_ipv6_polluted(&v6)),
+        };
+        if polluted {
+            debug!("[DOMESTIC-POLLUTED-{tag}] {clean_domain} {ip} -> foreign");
+            return false;
+        }
 
-                // 如果是 NOERROR 且没有任何 AAAA 记录，视为 NODATA
-                if msg.response_code() == ResponseCode::NoError
-                    && !msg
-                        .answers()
-                        .iter()
-                        .any(|rr| rr.record_type() == RecordType::AAAA)
-                {
-                    if self.trust_domestic_nodata_reply {
-                        debug!("[DOMESTIC-NODATA-AAAA] {} trusted, NODATA", clean_domain);
-                        return true;
-                    } else {
-                        debug!(
-                            "[DOMESTIC-NODATA-AAAA] {} not trusted, fallback to foreign",
-                            clean_domain
-                        );
-                        return false;
-                    }
-                }
+        // AAAA 只看污染、不查归属地：保持既有行为（Country-only-cn-private.mmdb
+        // 的 IPv6 覆盖有限），要改需单独评估
+        if record_type != RecordType::A {
+            debug!("[DOMESTIC-KEEP-{tag}] {clean_domain} ({ip})");
+            return true;
+        }
 
-                let first_ipv6 = msg.answers().iter().find_map(|rr| {
-                    if rr.record_type() == RecordType::AAAA {
-                        rr.data().and_then(|d| d.ip_addr())
-                    } else {
-                        None
-                    }
-                });
-
-                match first_ipv6 {
-                    Some(IpAddr::V6(ipv6)) => {
-                        let ipv6_polluted = self
-                            .pollution_checker
-                            .as_ref()
-                            .map(|c| c.is_ipv6_polluted(&ipv6))
-                            .unwrap_or(false);
-                        if ipv6_polluted {
-                            debug!(
-                                "[DOMESTIC-POLLUTED-AAAA] {} ({}) -> foreign",
-                                clean_domain, ipv6
-                            );
-                            false
-                        } else {
-                            debug!("[DOMESTIC-KEEP-AAAA] {} ({})", clean_domain, ipv6);
-                            true
-                        }
-                    }
-                    Some(_) => true,
-                    None => {
-                        debug!("[DOMESTIC-NO-IP-AAAA] {} -> foreign", clean_domain);
-                        false
-                    }
-                }
-            }
-            None => {
-                debug!("[DOMESTIC-TIMEOUT-AAAA] {} -> foreign", clean_domain);
-                false
-            }
+        if self.is_domestic_country_ip(ip) {
+            debug!("[DOMESTIC-KEEP-{tag}] {clean_domain} ({ip} - China)");
+            true
+        } else {
+            debug!("[DOMESTIC-REJECT-{tag}] {clean_domain} ({ip} - not China) -> foreign");
+            false
         }
     }
 
@@ -987,10 +972,18 @@ impl DnsServer {
         domestic_resp: &Option<Vec<u8>>,
     ) -> bool {
         match kind {
-            AddressQueryKind::A => self.should_use_domestic_a_response(clean_domain, domestic_resp),
-            AddressQueryKind::Aaaa => {
-                self.should_use_domestic_aaaa_response(clean_domain, domestic_resp)
-            }
+            AddressQueryKind::A => self.should_use_domestic_address_response(
+                clean_domain,
+                domestic_resp,
+                RecordType::A,
+                "A",
+            ),
+            AddressQueryKind::Aaaa => self.should_use_domestic_address_response(
+                clean_domain,
+                domestic_resp,
+                RecordType::AAAA,
+                "AAAA",
+            ),
             AddressQueryKind::Https => {
                 self.should_use_domestic_https_response(clean_domain, domestic_resp)
             }
@@ -1364,58 +1357,54 @@ impl DnsServer {
         clean_domain: &str,
         domestic_resp: &Option<Vec<u8>>,
     ) -> bool {
-        match domestic_resp {
-            Some(data) => {
-                let all_hints = extract_answer_ips(data).unwrap_or_default();
-                if all_hints.is_empty() {
-                    debug!("[DOMESTIC-HTTPS] {} no hints -> keep", clean_domain);
-                    return true;
-                } else {
-                    debug!(
-                        "[HTTPS-DEBUG] {} domestic hints: {:?}",
-                        clean_domain, all_hints
-                    );
-                }
-                for ip in all_hints {
-                    match ip {
-                        IpAddr::V4(v4) => {
-                            let v4_polluted = self
-                                .pollution_checker
-                                .as_ref()
-                                .map(|c| c.is_ipv4_polluted(&v4))
-                                .unwrap_or(false);
-                            if v4_polluted || !self.is_domestic_country_ip(ip) {
-                                debug!(
-                                    "[DOMESTIC-HTTPS-REJECT] {} IPv4 {} not domestic -> foreign",
-                                    clean_domain, v4
-                                );
-                                return false;
-                            }
-                        }
-                        IpAddr::V6(v6) => {
-                            let v6_polluted = self
-                                .pollution_checker
-                                .as_ref()
-                                .map(|c| c.is_ipv6_polluted(&v6))
-                                .unwrap_or(false);
-                            if v6_polluted || !self.is_domestic_country_ip(ip) {
-                                debug!(
-                                    "[DOMESTIC-HTTPS-REJECT] {} IPv6 {} polluted/not domestic -> foreign",
-                                    clean_domain, v6
-                                );
-                                return false;
-                            }
-                        }
-                    }
-                }
-                debug!("[DOMESTIC-HTTPS-KEEP] {} all hints domestic", clean_domain);
-                true
-            }
-            None => {
-                debug!("[DOMESTIC-HTTPS-TIMEOUT] {} -> foreign", clean_domain);
-                false
-            }
+        let Some(data) = domestic_resp else {
+            debug!("[DOMESTIC-HTTPS-TIMEOUT] {clean_domain} -> foreign");
+            return false;
+        };
+
+        // 解析不了说明我们看不懂这个应答（可能是较新的 RR 类型），
+        // 客户端也许能——保留国内应答，与 hints 解析失败的处理保持一致
+        let Ok(msg) = Message::from_vec(data) else {
+            debug!("[DOMESTIC-HTTPS-PARSE-ERR] {clean_domain} keep (unparsable)");
+            return true;
+        };
+
+        let hints = extract_answer_ips(data).unwrap_or_default();
+        let keep = decide_domestic_https(msg.response_code(), &hints, |ip| {
+            self.is_acceptable_https_hint(ip, clean_domain)
+        });
+
+        debug!(
+            "[DOMESTIC-HTTPS-{}] {clean_domain} rcode={:?} hints={}",
+            if keep { "KEEP" } else { "FOREIGN" },
+            msg.response_code(),
+            hints.len()
+        );
+
+        keep
+    }
+
+    /// HTTPS hints 里的单个地址是否可接受：先查污染表，再查归属地（v4/v6 都查）
+    fn is_acceptable_https_hint(&self, ip: IpAddr, clean_domain: &str) -> bool {
+        let polluted = match ip {
+            IpAddr::V4(v4) => self
+                .pollution_checker
+                .as_ref()
+                .is_some_and(|c| c.is_ipv4_polluted(&v4)),
+            IpAddr::V6(v6) => self
+                .pollution_checker
+                .as_ref()
+                .is_some_and(|c| c.is_ipv6_polluted(&v6)),
+        };
+        if polluted {
+            debug!("[DOMESTIC-HTTPS-REJECT] {clean_domain} {ip} polluted -> foreign");
+            return false;
         }
+        if !self.is_domestic_country_ip(ip) {
+            debug!("[DOMESTIC-HTTPS-REJECT] {clean_domain} {ip} not domestic -> foreign");
+            return false;
+        }
+        true
     }
 
     /// 如果响应成功，则写入缓存并执行 mark_sites
@@ -2680,6 +2669,194 @@ mod tests {
         .expect("a mismatched oversized packet must not abort the lookup");
 
         assert_eq!(resp, clean);
+    }
+
+    // ========== decide_domestic_address（纯判定） ==========
+
+    fn ip4(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, last))
+    }
+
+    #[test]
+    fn test_decide_address_nodata_trusted() {
+        assert!(decide_domestic_address(
+            ResponseCode::NoError,
+            false,
+            None,
+            true,
+            |_| panic!("NODATA 分支不应查询地址")
+        ));
+    }
+
+    #[test]
+    fn test_decide_address_nodata_untrusted() {
+        assert!(!decide_domestic_address(
+            ResponseCode::NoError,
+            false,
+            None,
+            false,
+            |_| panic!("NODATA 分支不应查询地址")
+        ));
+    }
+
+    #[test]
+    fn test_decide_address_keeps_accepted_ip() {
+        assert!(decide_domestic_address(
+            ResponseCode::NoError,
+            true,
+            Some(ip4(1)),
+            false,
+            |ip| ip == ip4(1)
+        ));
+    }
+
+    #[test]
+    fn test_decide_address_rejects_unaccepted_ip() {
+        assert!(!decide_domestic_address(
+            ResponseCode::NoError,
+            true,
+            Some(ip4(2)),
+            false,
+            |ip| ip == ip4(1)
+        ));
+    }
+
+    #[test]
+    fn test_decide_address_nxdomain_falls_back_to_foreign() {
+        // NXDOMAIN 不是 NoError：即使配了 trust_domestic_nodata_reply 也不能信任
+        assert!(!decide_domestic_address(
+            ResponseCode::NXDomain,
+            false,
+            None,
+            true,
+            |_| true
+        ));
+    }
+
+    #[test]
+    fn test_decide_address_servfail_falls_back_to_foreign() {
+        assert!(!decide_domestic_address(
+            ResponseCode::ServFail,
+            false,
+            None,
+            true,
+            |_| true
+        ));
+    }
+
+    #[test]
+    fn test_decide_address_nxdomain_with_ip_falls_back() {
+        // NXDOMAIN 即便带着一个「可接受」的地址也不能采纳
+        assert!(!decide_domestic_address(
+            ResponseCode::NXDomain,
+            true,
+            Some(ip4(1)),
+            true,
+            |_| true
+        ));
+    }
+
+    #[test]
+    fn test_decide_address_servfail_with_ip_falls_back() {
+        assert!(!decide_domestic_address(
+            ResponseCode::ServFail,
+            true,
+            Some(ip4(1)),
+            true,
+            |_| true
+        ));
+    }
+
+    #[test]
+    fn test_decide_address_record_without_ip() {
+        // 有该类型的记录但取不出地址：不能采用
+        assert!(!decide_domestic_address(
+            ResponseCode::NoError,
+            true,
+            None,
+            true,
+            |_| true
+        ));
+    }
+
+    // ========== decide_domestic_https（纯判定） ==========
+
+    #[test]
+    fn test_decide_https_no_hints_kept() {
+        // HTTPS 应答常常只带 alpn、不含地址提示，这属于正常结果
+        assert!(decide_domestic_https(
+            ResponseCode::NoError,
+            &[],
+            |_| panic!("无 hints 时不应查询地址")
+        ));
+    }
+
+    #[test]
+    fn test_decide_https_all_hints_accepted() {
+        assert!(decide_domestic_https(
+            ResponseCode::NoError,
+            &[ip4(1), ip4(2)],
+            |_| true
+        ));
+    }
+
+    #[test]
+    fn test_decide_https_one_hint_rejected() {
+        // 任一 hint 被污染/非国内就要转国外
+        assert!(!decide_domestic_https(
+            ResponseCode::NoError,
+            &[ip4(1), ip4(2)],
+            |ip| ip == ip4(1)
+        ));
+    }
+
+    #[test]
+    fn test_decide_https_nxdomain_no_hints_falls_back() {
+        // NXDOMAIN 是「名字不存在」，按 RFC 2308 可能被缓存到整个名字上，
+        // 连累同名的 A/AAAA —— 必须转国外，不能当成「没有 HTTPS 记录」
+        assert!(!decide_domestic_https(
+            ResponseCode::NXDomain,
+            &[],
+            |_| panic!("非 NoError 时不应查询地址")
+        ));
+    }
+
+    #[test]
+    fn test_decide_https_refused_falls_back() {
+        assert!(!decide_domestic_https(
+            ResponseCode::Refused,
+            &[],
+            |_| panic!("上游故障时不应查询地址")
+        ));
+    }
+
+    #[test]
+    fn test_decide_https_formerr_falls_back() {
+        // 其他异常 RCODE 也不能采纳
+        assert!(!decide_domestic_https(
+            ResponseCode::FormErr,
+            &[],
+            |_| panic!("异常 RCODE 不应查询地址")
+        ));
+    }
+
+    #[test]
+    fn test_decide_https_servfail_falls_back() {
+        assert!(!decide_domestic_https(
+            ResponseCode::ServFail,
+            &[],
+            |_| panic!("非 NoError 时不应查询地址")
+        ));
+    }
+
+    #[test]
+    fn test_decide_https_nxdomain_with_hints_falls_back() {
+        // NXDOMAIN 带 hints 属畸形应答，转国外
+        assert!(!decide_domestic_https(
+            ResponseCode::NXDomain,
+            &[ip4(1)],
+            |_| true
+        ));
     }
 
     // ========== send_dns_query 的重试预算 ==========

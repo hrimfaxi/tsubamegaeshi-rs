@@ -1,6 +1,6 @@
 use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::rdata::svcb::{IpHint, SVCB, SvcParamKey, SvcParamValue};
-use hickory_proto::rr::rdata::{A as ARecord, AAAA as AAAARecord};
+use hickory_proto::rr::rdata::{A as ARecord, AAAA as AAAARecord, HTTPS as HttpsRr};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tracing::debug;
@@ -204,13 +204,12 @@ pub fn build_https_response(
     }
 
     let target_name = Name::from_ascii(".").unwrap(); // 当前域名
-    let svcb = RData::SVCB(SVCB::new(1, target_name, svc_params));
+    let svcb = SVCB::new(1, target_name, svc_params);
 
-    let mut answer = Record::new();
-    answer.set_name(q.name().clone());
-    answer.set_record_type(RecordType::HTTPS);
-    answer.set_ttl(ttl);
-    answer.set_data(Some(svcb));
+    // 必须用 RData::HTTPS 而不是「record_type=HTTPS + RData::SVCB」：
+    // hickory 的 Record::set_data 有 debug_assert 要求两者类型一致，
+    // 否则 debug 构建直接 panic（release 因为断言关闭才侥幸能跑）
+    let answer = Record::from_rdata(q.name().clone(), ttl, RData::HTTPS(HttpsRr(svcb)));
 
     resp.add_answer(answer);
     resp.to_vec().unwrap_or_default()
@@ -273,7 +272,7 @@ mod tests {
     use super::*;
     use hickory_proto::op::{Message, Query, ResponseCode};
     use hickory_proto::rr::{Name, RData, Record, RecordType};
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     fn sample_query() -> Message {
         let mut msg = Message::new();
@@ -402,10 +401,64 @@ mod tests {
         assert_eq!(resp.response_code(), ResponseCode::ServFail);
     }
 
-    // ========== build_https_response 暂不直接测 ==========
-    // 原因：hickory 对 RecordType::HTTPS + RData::SVCB 的序列化有严格类型检查，
-    // 与 pollution.rs 中遇到的 to_vec() panic 相同。
-    // 构造端行为已通过 pollution.rs 的 extract_answer_ips 间接覆盖。
+    // ========== build_https_response ==========
+
+    fn https_query() -> Message {
+        let mut msg = Message::new();
+        msg.set_id(1234);
+        msg.set_recursion_desired(true);
+        msg.add_query(Query::query(
+            Name::from_ascii("example.com").unwrap(),
+            RecordType::HTTPS,
+        ));
+        msg
+    }
+
+    #[test]
+    fn test_build_https_response_ipv4_hint() {
+        let query = https_query();
+        let ip = Ipv4Addr::new(1, 2, 3, 4);
+        let bytes = build_https_response(&query, vec![ip], vec![], 60);
+
+        let resp = Message::from_vec(&bytes).unwrap();
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+        assert_eq!(resp.answers().len(), 1);
+        assert_eq!(resp.answers()[0].record_type(), RecordType::HTTPS);
+        assert_eq!(resp.answers()[0].ttl(), 60);
+        // wire format 必须能被自己的解析器读回
+        assert_eq!(
+            extract_answer_ips(&bytes).unwrap(),
+            vec![IpAddr::V4(ip)],
+            "ipv4hint 必须出现在 wire format 里"
+        );
+    }
+
+    #[test]
+    fn test_build_https_response_both_hints() {
+        let query = https_query();
+        let v4 = Ipv4Addr::new(1, 2, 3, 4);
+        let v6 = Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111);
+        let bytes = build_https_response(&query, vec![v4], vec![v6], 300);
+
+        let resp = Message::from_vec(&bytes).unwrap();
+        assert_eq!(resp.answers()[0].record_type(), RecordType::HTTPS);
+        assert_eq!(resp.answers()[0].ttl(), 300);
+        assert_eq!(
+            extract_answer_ips(&bytes).unwrap(),
+            vec![IpAddr::V4(v4), IpAddr::V6(v6)]
+        );
+    }
+
+    #[test]
+    fn test_build_https_response_no_hints() {
+        let query = https_query();
+        let bytes = build_https_response(&query, vec![], vec![], 60);
+
+        let resp = Message::from_vec(&bytes).unwrap();
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+        assert_eq!(resp.answers().len(), 1);
+        assert!(extract_answer_ips(&bytes).unwrap().is_empty());
+    }
 
     // ========== response_cache_ttl ==========
 
