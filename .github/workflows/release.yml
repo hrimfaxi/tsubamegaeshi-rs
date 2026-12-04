@@ -173,7 +173,10 @@ jobs:
           command: test
           args: --all --release --target ${{ matrix.target }} ${{ matrix.extra-args }}
         env:
-          CROSS_CONTAINER_OPTS: "--network host"
+          # Docker 默认 seccomp 拦掉 32 位 compat 的 socketpair/socketcall 并返回 ENOSYS，
+          # tokio 建运行时 self-pipe 时直接 panic（i686 上必现）。测试容器是一次性的，
+          # 放开 seccomp 只影响 CI 的 test 步骤。
+          CROSS_CONTAINER_OPTS: "--network host --security-opt seccomp=unconfined"
           RUSTFLAGS: ${{ matrix.rustflags }}
 
       - name: Cargo build
