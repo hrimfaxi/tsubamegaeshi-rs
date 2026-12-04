@@ -3,14 +3,11 @@ use std::io;
 use std::net::IpAddr;
 use std::process::Command;
 use tokio::sync::Semaphore;
+use tracing::debug;
 
 pub static NFT_SEM: Semaphore = Semaphore::const_new(4);
 
 pub const NFT_TABLE_PREFIX: &str = "tsubamegaeshi_";
-
-pub trait NftManager: Send + Sync {
-    fn add_ip_to_group(&self, table: &str, addr: IpAddr) -> io::Result<()>;
-}
 
 pub struct CommandNftManager;
 
@@ -31,10 +28,8 @@ impl CommandNftManager {
 
         Ok(())
     }
-}
 
-impl NftManager for CommandNftManager {
-    fn add_ip_to_group(&self, table: &str, addr: IpAddr) -> io::Result<()> {
+    pub fn add_ip_to_group(&self, table: &str, addr: IpAddr) -> io::Result<()> {
         let set_name = match addr {
             IpAddr::V4(_) => "spam_ips",
             IpAddr::V6(_) => "spam_ips6",
@@ -47,17 +42,32 @@ impl NftManager for CommandNftManager {
             .output()?;
 
         if output.status.success() {
-            Ok(())
-        } else {
-            // nft 重复创建 table/set 时一般会报 already exists。
-            // 这里保留幂等行为，但其他错误返回。
-            let stderr = String::from_utf8_lossy(&output.stderr);
-
-            Err(io::Error::other(format!(
-                "nft add element failed: table={table}, set={set_name}, addr={addr}: {stderr}"
-            )))
+            debug!("[mark_sites] Added {addr} to {table}/{set_name}");
+            return Ok(());
         }
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        // 元素已经在 set 里：重复标记是常态（每次缓存未命中都会写一遍），
+        // 不是错误。注意它也没有重置内核的 1 小时定时器。
+        if is_already_exists(&stderr) {
+            debug!("[mark_sites] {addr} already in {table}/{set_name}");
+            return Ok(());
+        }
+
+        Err(io::Error::other(format!(
+            "nft add element failed: table={table}, set={set_name}, addr={addr}: {stderr}"
+        )))
     }
+}
+
+/// nft 报「已存在」时的标准诊断。
+///
+/// 必须精确匹配 `File exists`，不能只看 `exists`：nft 的错误输出会回显失败的命令，
+/// 而表名本身可能就叫 `tsubamegaeshi_exists`——此时真正的错误是
+/// `No such file or directory`，却会被回显的表名命中，把失败当成「已经存在」。
+fn is_already_exists(stderr: &str) -> bool {
+    stderr.contains("File exists")
 }
 
 fn run_nft_ignore_existing(args: &[&str]) -> io::Result<()> {
@@ -69,7 +79,7 @@ fn run_nft_ignore_existing(args: &[&str]) -> io::Result<()> {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
 
-    if stderr.contains("File exists") || stderr.contains("exists") {
+    if is_already_exists(&stderr) {
         return Ok(());
     }
 
@@ -128,6 +138,32 @@ mod tests {
             })
             .collect();
         MarkSites { groups }
+    }
+
+    // ========== is_already_exists ==========
+
+    #[test]
+    fn test_is_already_exists_matches_eexist() {
+        assert!(is_already_exists(
+            "Error: Could not process rule: File exists"
+        ));
+    }
+
+    /// 表名里带 exists 时，真正的错误是「表不存在」——不能当成已存在
+    #[test]
+    fn test_is_already_exists_ignores_echoed_table_name() {
+        let stderr = "Error: No such file or directory\n\
+                      add element inet tsubamegaeshi_exists spam_ips { 1.2.3.4 }";
+        assert!(
+            !is_already_exists(stderr),
+            "回显的表名含 exists 不代表元素已存在"
+        );
+    }
+
+    #[test]
+    fn test_is_already_exists_other_errors() {
+        assert!(!is_already_exists("Error: Permission denied"));
+        assert!(!is_already_exists(""));
     }
 
     #[test]

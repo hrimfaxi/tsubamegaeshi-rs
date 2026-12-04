@@ -27,7 +27,7 @@ use crate::dns_utils::{
 };
 use crate::domain_utils::{canonical_domain, domain_matches_suffix_canonical, is_forced_canonical};
 use crate::gfwlist::BloomDomainChecker;
-use crate::mark_sites::{CommandNftManager, MarkGroup, MarkSites, NFT_SEM, NftManager};
+use crate::mark_sites::{CommandNftManager, MarkGroup, MarkSites, NFT_SEM};
 use crate::pollution::{PollutionChecker, PollutionResult, extract_answer_ips};
 use crate::task_guard::TaskGuard;
 
@@ -67,7 +67,6 @@ pub struct DnsServer {
     pub hosts_v4: Option<HashMap<String, Vec<Ipv4Addr>>>,
     pub hosts_v6: Option<HashMap<String, Vec<Ipv6Addr>>>,
     pub mark_sites: Option<MarkSites>,
-    pub nft_manager: Option<Arc<CommandNftManager>>,
     pub adblock_checker: Option<Arc<AdblockChecker>>,
     pub domestic_countries: Vec<String>,
     pub pollution_checker: Option<PollutionChecker>,
@@ -582,7 +581,6 @@ impl DnsServer {
         let Some(mark_sites) = &self.mark_sites else {
             return;
         };
-        let Some(nft) = &self.nft_manager else { return };
 
         let matched_groups: Vec<&MarkGroup> = mark_sites.match_groups(clean_domain).collect();
         if matched_groups.is_empty() {
@@ -609,7 +607,6 @@ impl DnsServer {
 
         let ips: HashSet<IpAddr> = all_ips.into_iter().collect();
 
-        let nft_manager = nft.clone();
         let tables: Vec<String> = matched_groups.iter().map(|g| g.nft_table.clone()).collect();
         let mut entries = Vec::new();
         for ip in &ips {
@@ -626,13 +623,11 @@ impl DnsServer {
         self.task_guard.spawn_blocking(move || {
             let _permit = permit;
             for (table, ip) in entries {
-                if let Err(e) = nft_manager.as_ref().add_ip_to_group(&table, ip) {
+                if let Err(e) = CommandNftManager.add_ip_to_group(&table, ip) {
                     error!(
                         "[mark_sites] Failed to add {} to table {}: {}",
                         ip, table, e
                     );
-                } else {
-                    debug!("[mark_sites] Added {} to table {}", ip, table);
                 }
             }
         });

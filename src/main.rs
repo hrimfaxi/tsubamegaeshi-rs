@@ -258,14 +258,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let nft_manager = mark_sites.as_ref().map(|_| Arc::new(CommandNftManager));
-
     // 初始化 nft 表与集合
-    if let Some(ref ms) = mark_sites
-        && let Some(ref nft) = nft_manager
-    {
+    if let Some(ref ms) = mark_sites {
         for group in &ms.groups {
-            if let Err(e) = nft.ensure_table(&group.nft_table) {
+            if let Err(e) = CommandNftManager.ensure_table(&group.nft_table) {
                 error!("Failed to ensure nft table '{}': {}", group.nft_table, e);
             }
         }
@@ -287,7 +283,6 @@ async fn main() -> anyhow::Result<()> {
         hosts_v4,
         hosts_v6,
         mark_sites,
-        nft_manager,
         adblock_checker,
         domestic_countries: config.domestic_countries,
         pollution_checker,
