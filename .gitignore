@@ -8,4 +8,7 @@ fuck_gfw_ipv6_injector.sh
 gfwlist.txt
 new_ipv6.txt
 testme
-openwrt-*.sh
+
+# 本机交叉编译/部署参数：SDK 缓存与目标路由器，都不入库
+.sdk-*.conf
+.deploy.conf

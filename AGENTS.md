@@ -17,6 +17,21 @@ cargo fmt -- --check                 # 格式检查
 
 OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开发不需要。
 
+### OpenWrt 交叉编译与部署
+
+`openwrt-build.sh` 是唯一的实现，`openwrt-{aarch64,x86_64,ramips}.sh` 只是三行 wrapper：
+
+```bash
+./openwrt-aarch64.sh            # 没配目标路由器时用 gum 选（只编译不部署也可）
+./openwrt-aarch64.sh <路由器>   # 指定这一次的目标
+./openwrt-aarch64.sh select     # 重选 SDK 与目标路由器
+```
+
+- SDK 不写死在脚本里：扫 `$SDK_ROOT`（默认 `~/temp`）下所有 `openwrt-sdk-*`，按 `staging_dir/toolchain-*` 目录名判架构，选定结果缓存在本机的 `.sdk-<arch>.conf`。ramips 走 `cross +nightly -Z build-std`，不用 SDK。
+- 目标路由器按架构分别记在本机的 `.deploy.conf`（`TARGET_aarch64` / `TARGET_x86_64` / `TARGET_ramips`），候选默认取 `~/.ssh/config` 的 Host 别名。`.deploy.conf` 与 `.sdk-*.conf` 都不入库，字段见 `.deploy.conf.example`。
+- `Cargo.toml` 的 release profile 已 `strip = true`，脚本不再跑外部 strip；upx 在 cargo 产物的**副本**（`*.deploy`）上压，避免硬链接与「AlreadyPacked」把失败伪装成跳过。
+- 部署只覆盖 `/usr/bin/tsubamegaeshi-rs` 和 `/usr/libexec/*.sh`，然后 `service tsubamegaeshi-rs restart`；`/etc/tsubamegaeshi-rs/` 下的配置与数据不动。
+
 ## Rust 工具链
 
 - **Edition 2024**（`Cargo.toml` 第 4 行）— 要求 rustc >= 1.85
