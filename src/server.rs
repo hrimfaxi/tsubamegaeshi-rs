@@ -77,6 +77,17 @@ pub struct DnsServer {
     pub in_flight: AtomicUsize,
 }
 
+/// 收包缓冲区大小。客户端可以在 EDNS OPT 里声明任意 UDP payload 尺寸
+/// （`dig +bufsize=65535`），大 TXT / DNSSEC RRset 能让应答超过 4 KB。
+///
+/// 取 8192 而不是 4096：UDP 没有可读的截断标记（tokio 不暴露 MSG_TRUNC），
+/// 只能拿「收满缓冲」当判据，而这个判据无法区分「真被截断」和「应答长度正好等于
+/// 缓冲」。大多数上游自身的 max-udp-size 在 1232~4096，所以 8192 之后基本不会再
+/// 出现合法应答正好装满缓冲、被截断检测误杀的情况。
+///
+/// 代价：每个 in-flight 请求在等上游时持有 8 KB，1024 并发约 8 MB。
+const RECV_BUF_SIZE: usize = 8192;
+
 async fn bind_ephemeral_udp_for(upstream: &SocketAddr) -> std::io::Result<UdpSocket> {
     match upstream {
         SocketAddr::V4(_) => UdpSocket::bind("0.0.0.0:0").await,
@@ -192,32 +203,111 @@ async fn query_upstream_once(
     upstream: &SocketAddr,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let socket = bind_ephemeral_udp_for(upstream)
-        .await
-        .map_err(|e| format!("bind ephemeral socket failed: {e}"))?;
+    // 整次尝试（绑定 → connect → 发送 → 收包）共用同一个截止时间：
+    // 只包住 recv 的话，前面几步耗掉的预算不会被扣减，timeout 就不是严格上限
+    let deadline = tokio::time::Instant::now() + timeout;
 
-    if let Err(e) = socket.connect(upstream).await {
-        return Err(format!("connect (UDP) unexpectedly failed: {e}"));
-    }
+    let attempt = async {
+        let socket = bind_ephemeral_udp_for(upstream)
+            .await
+            .map_err(|e| format!("bind ephemeral socket failed: {e}"))?;
 
-    if let Err(e) = socket.send(request).await {
-        return Err(format!("send failed: {e}"));
-    }
+        socket
+            .connect(upstream)
+            .await
+            .map_err(|e| format!("connect (UDP) unexpectedly failed: {e}"))?;
 
-    let mut buf = [0u8; 4096];
-    let recv_result = tokio::time::timeout(timeout, socket.recv(&mut buf)).await;
+        socket
+            .send(request)
+            .await
+            .map_err(|e| format!("send failed: {e}"))?;
 
-    match recv_result {
-        Ok(Ok(len)) => {
-            let resp = buf[..len].to_vec();
-            if request.len() >= 2 && resp.len() >= 2 && request[0..2] != resp[0..2] {
-                return Err("response ID mismatch".to_string());
-            }
-            Ok(resp)
+        let mut buf = [0u8; RECV_BUF_SIZE];
+        let len = socket
+            .recv(&mut buf)
+            .await
+            .map_err(|e| format!("recv failed: {e}"))?;
+
+        if len == buf.len() {
+            return Err(format!(
+                "response truncated at {} bytes (buffer full)",
+                buf.len()
+            ));
         }
-        Ok(Err(e)) => Err(format!("recv failed: {e}")),
+
+        let resp = buf[..len].to_vec();
+        if request.len() >= 2 && resp.len() >= 2 && request[0..2] != resp[0..2] {
+            return Err("response ID mismatch".to_string());
+        }
+        Ok::<Vec<u8>, String>(resp)
+    };
+
+    match tokio::time::timeout_at(deadline, attempt).await {
+        Ok(result) => result,
         Err(_elapsed) => Err("timeout waiting for response".to_string()),
     }
+}
+
+/// 两次尝试之间的退避上限
+const RETRY_BACKOFF: Duration = Duration::from_secs(2);
+
+/// 带重试的单上游查询：在 `timeout` 预算内重试，每次尝试只花掉剩余时间。
+/// 与 `query_upstream_once` 一样抽成自由函数，便于在测试里直接驱动真实 UDP mock。
+async fn send_dns_query(
+    request: &[u8],
+    upstream: &SocketAddr,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + timeout;
+    let mut attempt = 0;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+
+        if attempt > 0 {
+            // 剩余时间不够「退避 + 一次有效尝试」就不再试：否则会一直睡到
+            // deadline 之后，再发一个注定超时的包，还把真实错误盖成 timeout
+            if deadline.saturating_duration_since(now) <= RETRY_BACKOFF {
+                break;
+            }
+            sleep(RETRY_BACKOFF).await;
+        }
+
+        // 每次尝试只用剩余预算；计时器晚醒导致预算归零时也到此为止
+        let budget = deadline.saturating_duration_since(Instant::now());
+        if budget.is_zero() {
+            break;
+        }
+
+        attempt += 1;
+        debug!(
+            "Sending DNS query to {} (attempt {}, budget {:?})",
+            upstream, attempt, budget
+        );
+
+        match query_upstream_once(request, upstream, budget).await {
+            Ok(resp) => return Some(resp),
+            Err(e) => {
+                debug!(
+                    "DNS query to {} failed (attempt {}): {}",
+                    upstream, attempt, e
+                );
+                last_error = Some(e);
+            }
+        }
+    }
+
+    if let Some(err) = last_error {
+        warn!(
+            "DNS query to {} failed after {} attempt(s) within {:?}: {}",
+            upstream, attempt, timeout, err
+        );
+    }
+    None
 }
 
 /// 单个国外上游：一次发送，循环接收，污染检测
@@ -236,24 +326,32 @@ async fn foreign_query_filtered(
         return None;
     }
 
-    let socket = match bind_ephemeral_udp_for(upstream).await {
-        Ok(s) => s,
-        Err(e) => {
-            error!("Foreign multiple recv: bind failed: {}", e);
+    // 绑定/connect/发送同样计入预算：只限制收包的话，前面几步耗掉的时间不会扣减
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    let setup = async {
+        let socket = bind_ephemeral_udp_for(upstream).await?;
+        socket.connect(upstream).await?;
+        socket.send(request).await?;
+        Ok::<_, std::io::Error>(socket)
+    };
+
+    let socket = match tokio::time::timeout_at(deadline, setup).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            error!("Foreign multiple recv: setup failed: {}", e);
+            return None;
+        }
+        Err(_) => {
+            warn!(
+                "[FOREIGN-TIMEOUT] {} -> {} timeout during setup ({:?})",
+                domain, upstream, timeout
+            );
             return None;
         }
     };
-    if let Err(e) = socket.connect(upstream).await {
-        error!("Foreign multiple recv: connect failed: {}", e);
-        return None;
-    }
-    if let Err(e) = socket.send(request).await {
-        error!("Foreign multiple recv: send failed: {}", e);
-        return None;
-    }
 
-    let mut buf = [0u8; 4096];
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; RECV_BUF_SIZE];
     let req_id = u16::from_be_bytes([request[0], request[1]]);
     let mut polluted_count = 0;
     let mut recv_count = 0;
@@ -274,10 +372,23 @@ async fn foreign_query_filtered(
                     continue;
                 }
 
+                // 关联性先于截断判断：ID 对不上的超大包是无关报文，直接丢掉，
+                // 不能让它打断本次查询（与 classify_answer 的判定顺序一致）
                 let resp_id = u16::from_be_bytes([buf[0], buf[1]]);
                 if resp_id != req_id {
                     debug!("recv #{}: id mismatch", recv_count);
                     continue;
+                }
+
+                // 截断的包解析出来是半个应答，不能当干净结果交给竞速
+                if len == buf.len() {
+                    warn!(
+                        "recv #{}: response truncated at {} bytes, giving up on {}",
+                        recv_count,
+                        buf.len(),
+                        upstream
+                    );
+                    return None;
                 }
 
                 let data = buf[..len].to_vec();
@@ -342,7 +453,7 @@ impl DnsServer {
             Some(checker) => {
                 foreign_query_filtered(request, upstream, timeout, domain, checker).await
             }
-            None => self.send_dns_query(request, upstream).await,
+            None => send_dns_query(request, upstream, timeout).await,
         }
     }
 
@@ -1004,11 +1115,11 @@ impl DnsServer {
     ) -> Option<Vec<u8>> {
         match upstreams {
             [] => None,
-            [single] => self.send_dns_query(request, single).await,
+            [single] => send_dns_query(request, single, self.timeout).await,
             _ => {
                 let futures = upstreams
                     .iter()
-                    .map(|upstream| (*upstream, self.send_dns_query(request, upstream)))
+                    .map(|upstream| (*upstream, send_dns_query(request, upstream, self.timeout)))
                     .collect();
 
                 race_queries(request, futures).await
@@ -1017,7 +1128,7 @@ impl DnsServer {
     }
 
     pub async fn run(self: Arc<Self>) {
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; RECV_BUF_SIZE];
 
         struct Guard(Arc<DnsServer>);
         impl Drop for Guard {
@@ -1187,50 +1298,6 @@ impl DnsServer {
                 );
             }
         }
-    }
-
-    pub async fn send_dns_query(&self, request: &[u8], upstream: &SocketAddr) -> Option<Vec<u8>> {
-        let deadline = Instant::now() + self.timeout;
-        let mut attempt = 0;
-        let mut last_error: Option<String> = None;
-
-        loop {
-            let now = Instant::now();
-            // 如果已经超过截止时间，直接退出
-            if now >= deadline {
-                break;
-            }
-
-            if attempt > 0 {
-                // 计算剩余可用时间（饱和到非负）
-                let remaining = deadline.saturating_duration_since(now);
-                // 等待至多 2 秒，但不超过剩余时间
-                let wait = std::cmp::min(remaining, Duration::from_secs(2));
-                sleep(wait).await;
-            }
-
-            attempt += 1;
-            debug!("Sending DNS query to {} (attempt {})", upstream, attempt);
-
-            match query_upstream_once(request, upstream, self.timeout).await {
-                Ok(resp) => return Some(resp),
-                Err(e) => {
-                    debug!(
-                        "DNS query to {} failed (attempt {}): {}",
-                        upstream, attempt, e
-                    );
-                    last_error = Some(e);
-                }
-            }
-        }
-
-        if let Some(err) = last_error {
-            warn!(
-                "DNS query to {} failed after {} attempt(s) within {:?}: {}",
-                upstream, attempt, self.timeout, err
-            );
-        }
-        None
     }
 
     pub async fn forward_to_upstream(
@@ -1431,7 +1498,7 @@ mod tests {
     use crate::config::OneOrMany;
     use crate::pollution::{PollutionChecker, PollutionResult};
     use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
-    use hickory_proto::rr::{DNSClass, Name, RecordType};
+    use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
     use std::collections::{HashMap, HashSet};
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::pin::Pin;
@@ -2154,7 +2221,7 @@ mod tests {
         let addr = socket.local_addr().unwrap();
 
         tokio::spawn(async move {
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; RECV_BUF_SIZE];
             loop {
                 let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
                     return;
@@ -2182,6 +2249,58 @@ mod tests {
         });
 
         addr
+    }
+
+    /// 原样回包的 mock（不改写响应 ID），用于模拟 ID 对不上的无关报文
+    async fn spawn_mock_upstream_raw(responses: Vec<(Vec<u8>, Duration)>) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; RECV_BUF_SIZE];
+            loop {
+                let Ok((_, peer)) = socket.recv_from(&mut buf).await else {
+                    return;
+                };
+                for (response, delay) in &responses {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(*delay).await;
+                    }
+                    let _ = socket.send_to(response, peer).await;
+                }
+            }
+        });
+
+        addr
+    }
+
+    /// 第一次查询回一个事务 ID 不匹配的应答（让当前实现立即结束该次尝试），
+    /// 之后只计数不回包。返回 (地址, 收到的查询数)。
+    ///
+    /// 用它制造「第一次快速失败、第二次静默」不依赖 ICMP 端口不可达。
+    async fn spawn_mock_upstream_fail_then_silent() -> (SocketAddr, Arc<AtomicUsize>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_in_task = hits.clone();
+
+        tokio::spawn(async move {
+            let mut buf = [0u8; RECV_BUF_SIZE];
+            let mut answered = false;
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                hits_in_task.fetch_add(1, Ordering::Relaxed);
+                if !answered && len >= 2 {
+                    answered = true;
+                    let mut resp = ok_packet();
+                    // 破坏事务 ID：query_upstream_once 会立即返回 Err
+                    resp[0] = buf[0] ^ 0xFF;
+                    resp[1] = buf[1] ^ 0xFF;
+                    let _ = socket.send_to(&resp, peer).await;
+                }
+            }
+        });
+
+        (addr, hits)
     }
 
     /// 只回一个包的 mock
@@ -2338,6 +2457,180 @@ mod tests {
         // 污染包既不能判胜，也不能成为兜底结果；胜者是更快的干净应答
         assert_eq!(resp, clean_b);
         assert_eq!(classify_answer(&request, &resp), RaceVerdict::Usable);
+    }
+
+    /// 一条 A 应答塞满 600 条记录，总长超过 RECV_BUF_SIZE
+    fn oversized_packet() -> Vec<u8> {
+        let query = a_query();
+        let name = query.queries()[0].name().clone();
+        let mut msg = Message::new();
+        msg.set_id(query.id());
+        msg.set_message_type(MessageType::Response);
+        msg.set_response_code(ResponseCode::NoError);
+        msg.add_query(query.queries()[0].clone());
+
+        for i in 0..600u32 {
+            let mut answer = Record::new();
+            answer.set_name(name.clone());
+            answer.set_record_type(RecordType::A);
+            answer.set_ttl(60);
+            answer.set_data(Some(RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::from(
+                i.to_be_bytes(),
+            )))));
+            msg.add_answer(answer);
+        }
+
+        let bytes = msg.to_vec().unwrap();
+        assert!(bytes.len() > RECV_BUF_SIZE, "len={}", bytes.len());
+        bytes
+    }
+
+    #[tokio::test]
+    async fn test_query_upstream_once_rejects_truncated_response() {
+        let request = a_query().to_vec().unwrap();
+        let upstream = spawn_mock_upstream(oversized_packet(), Duration::ZERO).await;
+
+        let err = query_upstream_once(&request, &upstream, Duration::from_secs(2))
+            .await
+            .expect_err("oversized answer must not be accepted as a valid answer");
+        assert!(err.contains("truncated"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn test_foreign_query_filtered_rejects_truncated_response() {
+        let request = a_query().to_vec().unwrap();
+        let upstream = spawn_mock_upstream(oversized_packet(), Duration::ZERO).await;
+        let checker = PollutionChecker {
+            v4: HashSet::new(),
+            v6: HashSet::new(),
+            max_packets: 5,
+        };
+
+        // 截断包既不能当干净结果返回，也不该等到超时：立刻放弃这个上游
+        let started = Instant::now();
+        let resp = foreign_query_filtered(
+            &request,
+            &upstream,
+            Duration::from_millis(500),
+            "example.com",
+            &checker,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert!(resp.is_none(), "truncated answer must be rejected");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "should give up immediately, elapsed={elapsed:?}"
+        );
+    }
+
+    /// ID 对不上的超大包是无关报文：应当被忽略，而不是让本次查询提前放弃
+    #[tokio::test]
+    async fn test_foreign_query_filtered_ignores_oversized_mismatched_id() {
+        let request = a_query().to_vec().unwrap();
+
+        // 超大 + ID 故意不匹配
+        let mut oversized_wrong_id = oversized_packet();
+        oversized_wrong_id[0] = 0xFF;
+        oversized_wrong_id[1] = 0xFF;
+
+        let clean = ok_packet();
+        let upstream = spawn_mock_upstream_raw(vec![
+            (oversized_wrong_id, Duration::ZERO),
+            (clean.clone(), Duration::from_millis(20)),
+        ])
+        .await;
+
+        let checker = PollutionChecker {
+            v4: HashSet::new(),
+            v6: HashSet::new(),
+            max_packets: 5,
+        };
+
+        let resp = foreign_query_filtered(
+            &request,
+            &upstream,
+            Duration::from_secs(2),
+            "example.com",
+            &checker,
+        )
+        .await
+        .expect("a mismatched oversized packet must not abort the lookup");
+
+        assert_eq!(resp, clean);
+    }
+
+    // ========== send_dns_query 的重试预算 ==========
+
+    /// 重试不能把总耗时拖出 timeout：第一次尝试立即失败（上游回了事务 ID 不匹配的
+    /// 应答），退避之后第二次尝试只能用剩余预算。若复用完整 timeout，总耗时约为
+    /// timeout + 退避时间。
+    #[tokio::test]
+    async fn test_send_dns_query_retry_stays_within_timeout() {
+        let request = a_query().to_vec().unwrap();
+        let (upstream, hits) = spawn_mock_upstream_fail_then_silent().await;
+
+        // 比退避（2s）多一点，保证第一次快速失败后仍有预算做第二次尝试
+        let timeout = Duration::from_millis(2500);
+        let started = Instant::now();
+        let resp = send_dns_query(&request, &upstream, timeout).await;
+        let elapsed = started.elapsed();
+
+        assert!(resp.is_none(), "silent upstream must yield None");
+        // 上游确实收到了第二个查询包——只靠耗时断言无法区分「重试了」和
+        // 「第一次尝试自己等满了预算」
+        assert!(
+            hits.load(Ordering::Relaxed) >= 2,
+            "retry must actually send a second query, hits={}",
+            hits.load(Ordering::Relaxed)
+        );
+        // 应经历过 2s 退避 + 第二次尝试
+        assert!(
+            elapsed >= Duration::from_secs(2),
+            "expected a retry after backoff, elapsed={elapsed:?}"
+        );
+        // 旧实现会在 2s 退避后再等满整个 timeout（约 4.5s）
+        assert!(
+            elapsed < Duration::from_millis(3500),
+            "retry must stay within timeout budget, elapsed={elapsed:?}"
+        );
+    }
+
+    /// timeout 比退避（2s）还短时不该再重试：旧实现会 sleep 到 deadline，
+    /// 然后带着零预算发出第二个包，把真实错误（ID 不匹配）盖成 timeout。
+    #[tokio::test]
+    async fn test_send_dns_query_skips_unaffordable_retry() {
+        let request = a_query().to_vec().unwrap();
+        let (upstream, hits) = spawn_mock_upstream_fail_then_silent().await;
+
+        let started = Instant::now();
+        let resp = send_dns_query(&request, &upstream, Duration::from_millis(500)).await;
+        let elapsed = started.elapsed();
+
+        assert!(resp.is_none());
+        assert_eq!(
+            hits.load(Ordering::Relaxed),
+            1,
+            "负担不起退避时不该发第二个包"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "must not sleep a backoff it cannot afford, elapsed={elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_send_dns_query_returns_answer_on_first_try() {
+        let request = a_query().to_vec().unwrap();
+        let upstream = spawn_mock_upstream(ok_packet(), Duration::ZERO).await;
+
+        let started = Instant::now();
+        let resp = send_dns_query(&request, &upstream, Duration::from_secs(2))
+            .await
+            .expect("mock upstream answers immediately");
+        assert_eq!(classify_answer(&request, &resp), RaceVerdict::Usable);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]
