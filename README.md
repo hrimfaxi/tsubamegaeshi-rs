@@ -7,6 +7,7 @@
 专为 OpenWrt 路由器设计的轻量级 DNS 分流工具。Rust 实现，单二进制 ~700KB，无 C 依赖，flash 空间紧张的小路由也能轻松放下。
 
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fhrimfaxi%2Ftsubamegaeshi-rs%2Fbadges%2Fcoverage.json)](https://github.com/hrimfaxi/tsubamegaeshi-rs/actions/workflows/coverage.yml)
 ![Platform](https://img.shields.io/badge/Platform-OpenWrt-blue)
 ![Language](https://img.shields.io/badge/Language-Rust-orange)
 ![Binary](https://img.shields.io/badge/Binary-~700KB-blueviolet)
@@ -547,6 +548,19 @@ upx --lzma target/release/tsubamegaeshi-rs
 ```
 
 Cargo.toml 中已包含 release profile（`opt-level = "z"`、LTO、strip、`panic = "abort"`），无需额外配置。
+
+### 测试与覆盖率
+
+```bash
+cargo test                             # 所有单元测试（各模块内联 #[cfg(test)]）
+
+# 行覆盖率（需 cargo-llvm-cov，走 dev profile——release 的 strip 会抹掉符号）
+cargo install cargo-llvm-cov
+cargo llvm-cov --lcov --output-path lcov.info
+cargo llvm-cov report                  # 终端汇总
+```
+
+CI 上 `.github/workflows/coverage.yml` 在每次 push master / PR 时跑一遍，覆盖率数字推到 `badges` 分支，README 顶部的徽章就指向那里。
 
 ### OpenWrt 编译
 
