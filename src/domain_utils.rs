@@ -30,24 +30,13 @@ pub fn canonical_domain_cow(domain: &str) -> Cow<'_, str> {
 /// // a.b.example.com -> ["a.b.example.com", "b.example.com", "example.com"]
 /// ```
 pub fn parent_label_suffixes(domain: &str) -> impl Iterator<Item = &str> {
-    let mut start = 0;
-    let mut done = false;
+    let mut rest = Some(domain);
     std::iter::from_fn(move || {
-        if done {
-            return None;
-        }
-        let current = &domain[start..];
-        // 不带点号就是最后一级标签，到此为止
-        match current.find('.') {
-            Some(pos) => {
-                start += pos + 1;
-                Some(current)
-            }
-            None => {
-                done = true;
-                None
-            }
-        }
+        let current = rest?;
+        // 不带点号就是最后一级标签，不参与匹配
+        let (_, tail) = current.split_once('.')?;
+        rest = tail.contains('.').then_some(tail);
+        Some(current)
     })
 }
 
