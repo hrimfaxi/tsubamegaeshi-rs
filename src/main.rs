@@ -25,7 +25,7 @@ use tracing::{error, info, warn};
 use adblock::{AdblockChecker, AdblockDecoder};
 use cache::DnsCache;
 use config::Config;
-use domain_utils::{canonical_domain, normalize_domain_list};
+use domain_utils::{DomainList, canonical_domain};
 use gfwlist::{BloomDomainChecker, GfwlistDecoder};
 use mark_sites::{CommandNftManager, MarkGroup, MarkRule, MarkSites, NFT_TABLE_PREFIX};
 use pollution::PollutionChecker;
@@ -220,16 +220,11 @@ async fn main() -> anyhow::Result<()> {
         (v4, v6)
     });
 
-    let special_suffixes: Option<Vec<String>> = config.special_suffixes.map(|v| {
-        v.iter()
-            .map(|s| canonical_domain(s))
-            .filter(|s| !s.is_empty())
-            .collect()
-    });
+    let special_suffixes = DomainList::new(config.special_suffixes.unwrap_or_default());
 
-    let force_foreign = normalize_domain_list(config.force_foreign_domains);
-    let force_domestic = normalize_domain_list(config.force_domestic_domains);
-    let ipv4_only_domains = normalize_domain_list(config.ipv4_only_domains);
+    let force_foreign = DomainList::new(config.force_foreign_domains.unwrap_or_default());
+    let force_domestic = DomainList::new(config.force_domestic_domains.unwrap_or_default());
+    let ipv4_only_domains = DomainList::new(config.ipv4_only_domains.unwrap_or_default());
 
     let mark_sites = config.marksite.as_ref().map(|map| {
         let groups: Vec<MarkGroup> = map
