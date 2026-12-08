@@ -229,6 +229,7 @@ async fn main() -> anyhow::Result<()> {
 
     let force_foreign = normalize_domain_list(config.force_foreign_domains);
     let force_domestic = normalize_domain_list(config.force_domestic_domains);
+    let ipv4_only_domains = normalize_domain_list(config.ipv4_only_domains);
 
     let mark_sites = config.marksite.as_ref().map(|map| {
         let groups: Vec<MarkGroup> = map
@@ -293,6 +294,7 @@ async fn main() -> anyhow::Result<()> {
         task_guard: task_guard.clone(),
         trust_domestic_nodata_reply: config.trust_domestic_nodata_reply,
         max_in_flight: config.max_in_flight,
+        ipv4_only_domains,
         in_flight: AtomicUsize::new(0),
     });
 

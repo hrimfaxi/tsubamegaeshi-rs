@@ -38,6 +38,13 @@ cache_size = 300
 query_timeout_sec = 3
 log_level = "debug"
 enable_ipv6_aaaa = false
+
+# 只对指定域名关闭 IPv6：AAAA 与 HTTPS 查询返回 NODATA，其余域名不受影响。
+# 即使上面 enable_ipv6_aaaa = false（AAAA 已全局关闭），此名单仍会抑制命中域名的 HTTPS 应答。
+# 用于上游代理无 IPv6 出口、且客户端用 ECH 隐藏了 SNI 的站点——此时代理
+# 拿不到域名，只能按 IP 转发，客户端优先选 IPv6 就会连不上。
+# 前提：后缀匹配覆盖子域名，每个被匹配到的主机名（含子域名）都必须有自己的可用 A 记录。
+# ipv4_only_domains = ["example.com"]
 gfwlist_path = "/etc/tsubamegaeshi-rs/gfwlist.txt"
 mmdb_path = "/etc/tsubamegaeshi-rs/Country-only-cn-private.mmdb"
 gfbloom_fp_rate = 0.001

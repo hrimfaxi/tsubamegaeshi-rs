@@ -119,6 +119,29 @@ pub struct Config {
     /// 最大并发请求数, 防止tproxy成环用, 默认 1024
     #[serde(default = "default_max_in_flight")]
     pub max_in_flight: usize,
+
+    /// 这些域名对客户端只暴露 IPv4 地址：AAAA 与 HTTPS 查询都直接返回 NODATA，
+    /// 客户端按 RFC 9460 回退到 A 记录。
+    ///
+    /// 用于上游代理无 IPv6 出口、而客户端又通过 ECH 隐藏了 SNI 的场景：域名丢失
+    /// 后代理只能按 IP 转发，客户端优先选 IPv6 就会连不上。不给 HTTPS 记录同时
+    /// 也拿掉了 `ech`，SNI 回到明文，代理可以重新按域名转发。
+    ///
+    /// **启用条件：每一个被匹配到的主机名都必须有自己的可用 A 记录。** 名单条目按
+    /// 后缀匹配，`example.com` 会连同它所有子域名一起命中，所以要逐个确认子树里
+    /// 没有例外。HTTPS 记录不只是地址提示，还能把客户端引到另一个服务端点
+    /// （AliasMode）；把这类域名、或本身只有 AAAA 的域名加进来，会让它从"能连"
+    /// 变成"完全连不上"。
+    ///
+    /// 已知局限：
+    /// - 只影响实际经过本服务的查询。客户端全程走 DoH 时本程序不参与，什么都不生效。
+    /// - NODATA 由本地合成，不带 NSEC/NSEC3 否定证明、也不继承上游的 AD 位，
+    ///   自行做 DNSSEC 验证的客户端可能因此拒绝应答。
+    /// - 这些域名失去 `ech` 与 HTTP/3 的 `alpn` 提示，首次访问多一次 A 查询。
+    ///
+    /// 支持后缀匹配，语义与 `force_foreign_domains` 一致。
+    #[serde(default)]
+    pub ipv4_only_domains: Option<Vec<String>>,
 }
 
 fn default_domestic_countries() -> Vec<String> {
@@ -176,6 +199,7 @@ impl Config {
         "max_polluted_packets",
         "trust_domestic_nodata_reply",
         "max_in_flight",
+        "ipv4_only_domains",
     ];
 
     /// 返回 table 中本程序不认识的顶层键（通常是拼写错误）。
@@ -300,6 +324,7 @@ mod tests {
             max_polluted_packets: default_max_polluted_packets(),
             trust_domestic_nodata_reply: false,
             max_in_flight: default_max_in_flight(),
+            ipv4_only_domains: None,
         }
     }
 
@@ -589,6 +614,43 @@ mod tests {
         assert!(cfg.validate().is_err());
     }
 
+    // ========== ipv4_only_domains ==========
+
+    #[test]
+    fn test_toml_ipv4_only_domains() {
+        let toml_str = r#"
+            listen = "0.0.0.0:53"
+            domestic_upstream = "127.0.0.1:53"
+            foreign_upstream = "127.0.0.1:53"
+            mmdb_path = "/dev/null"
+            cache_size = 100
+            enable_ipv6_aaaa = true
+            domestic_countries = ["CN"]
+            ipv4_only_domains = ["example.com", "Example.COM"]
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(
+            cfg.ipv4_only_domains.unwrap(),
+            vec!["example.com".to_string(), "Example.COM".to_string()]
+        );
+    }
+
+    #[test]
+    fn test_toml_ipv4_only_domains_absent() {
+        let toml_str = r#"
+            listen = "0.0.0.0:53"
+            domestic_upstream = "127.0.0.1:53"
+            foreign_upstream = "127.0.0.1:53"
+            mmdb_path = "/dev/null"
+            cache_size = 100
+            enable_ipv6_aaaa = true
+            domestic_countries = ["CN"]
+        "#;
+        let cfg: Config = toml::from_str(toml_str).unwrap();
+        assert!(cfg.ipv4_only_domains.is_none(), "默认应为不抑制");
+    }
+
     // ========== 合法基线 ==========
 
     #[test]
@@ -642,6 +704,7 @@ mod tests {
             max_polluted_packets: default_max_polluted_packets(),
             trust_domestic_nodata_reply: false,
             max_in_flight: default_max_in_flight(),
+            ipv4_only_domains: Some(vec!["example.com".to_string()]),
         }
     }
 

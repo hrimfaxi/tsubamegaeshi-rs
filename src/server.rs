@@ -73,6 +73,8 @@ pub struct DnsServer {
     pub task_guard: Arc<TaskGuard>,
     pub trust_domestic_nodata_reply: bool,
     pub max_in_flight: usize,
+    /// 这些域名一律不暴露 IPv6 地址：AAAA 与 HTTPS 查询直接 NODATA
+    pub ipv4_only_domains: Option<Vec<String>>,
     pub in_flight: AtomicUsize,
 }
 
@@ -520,6 +522,25 @@ async fn foreign_query_filtered(
     }
 }
 
+/// 命中 `ipv4_only_domains` 时，AAAA 与 HTTPS 两种查询都直接回 NODATA。
+///
+/// 不给 HTTPS 记录是刻意的：客户端按 RFC 9460 会回退到 A/AAAA，而 AAAA 同样
+/// 是 NODATA，于是只剩 A。这样既不必改写 SVCB 参数（`mandatory` / `RRSIG` /
+/// 附加区 AAAA 全都不用处理），也顺带拿掉了 `ech` —— SNI 回到明文，代理能
+/// 嗅到域名按域名转发，不再走"IPv6 字面量交给无 IPv6 出口的上游"那条路。
+///
+/// 两半都要留：`ech` 也可能来自客户端自己的 DoH，那时剥 HTTPS 记录无效，而
+/// AAAA 抑制不依赖客户端怎么处理 `ech`。前提是查询确实经过本服务 —— 客户端
+/// 全程走 DoH 时本程序看不到任何查询。
+fn is_ipv4_only(
+    kind: AddressQueryKind,
+    domain: &str,
+    ipv4_only_list: &Option<Vec<String>>,
+) -> bool {
+    matches!(kind, AddressQueryKind::Aaaa | AddressQueryKind::Https)
+        && is_forced_canonical(domain, ipv4_only_list)
+}
+
 impl DnsServer {
     /// 单个国外上游查询：污染检测开启时走多接收过滤循环，否则退化为普通单次查询
     async fn foreign_query_inner(
@@ -728,22 +749,6 @@ impl DnsServer {
         }
     }
 
-    pub async fn forward_to_upstream_and_get(
-        &self,
-        request: &[u8],
-        query: &Message,
-        upstreams: &[SocketAddr],
-        client: &SocketAddr,
-    ) -> Vec<u8> {
-        let data = self
-            .race_upstreams_or_servfail(request, query, upstreams)
-            .await;
-
-        let _ = self.socket.send_to(&data, client).await;
-
-        data
-    }
-
     pub async fn forward_and_cache(
         &self,
         ctx: &RequestContext<'_>,
@@ -751,10 +756,12 @@ impl DnsServer {
         tag: &str,
     ) -> Vec<u8> {
         let resp = self
-            .forward_to_upstream_and_get(ctx.request, ctx.query_msg, upstreams, &ctx.src)
+            .race_upstreams_or_servfail(ctx.request, ctx.query_msg, upstreams)
             .await;
 
         debug_print_first_ip(&resp, tag, ctx.clean_domain, upstreams);
+
+        let _ = self.socket.send_to(&resp, ctx.src).await;
 
         self.apply_mark_sites(&resp, ctx.clean_domain).await;
 
@@ -988,6 +995,14 @@ impl DnsServer {
     pub async fn handle_address_request(&self, ctx: RequestContext<'_>) -> Vec<u8> {
         // 如果禁用了 AAAA，则不查缓存、不查上游，直接返回 NODATA
         if ctx.kind == AddressQueryKind::Aaaa && !self.enable_ipv6_aaaa {
+            let nodata = build_nodata_response(ctx.query_msg);
+            let _ = self.socket.send_to(&nodata, ctx.src).await;
+            return nodata;
+        }
+
+        // 抑制列表：AAAA 与 HTTPS 都不查上游，直接 NODATA，客户端自然回退到 A
+        if is_ipv4_only(ctx.kind, ctx.clean_domain, &self.ipv4_only_domains) {
+            debug!("[IPV4-ONLY] {} {:?} -> NODATA", ctx.clean_domain, ctx.kind);
             let nodata = build_nodata_response(ctx.query_msg);
             let _ = self.socket.send_to(&nodata, ctx.src).await;
             return nodata;
@@ -1505,6 +1520,330 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::UdpSocket;
+
+    // ========== 请求级：ipv4_only_domains 必须早于 hosts 与缓存 ==========
+
+    /// 手工构造一个最小 MMDB（221 字节）：1 个节点的搜索树，两条记录都指向
+    /// `node_count` 表示"查不到"，因此任何 `lookup` 都返回未找到。
+    ///
+    /// 格式见 MaxMind DB 规范：搜索树 → 16 字节分隔符 → 数据段 → 元数据标记
+    /// 与元数据。类型编码里 8 以上的类型（uint64、array 等）用控制字节 + 扩展
+    /// 类型字节表示。
+    fn minimal_mmdb() -> Vec<u8> {
+        fn ctrl(ty: u8, size: u8) -> Vec<u8> {
+            assert!(size < 29);
+            if ty <= 7 {
+                vec![(ty << 5) | size]
+            } else {
+                vec![size, ty - 7]
+            }
+        }
+        fn utf8(s: &str) -> Vec<u8> {
+            let mut out = ctrl(2, s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+            out
+        }
+        fn u16v(v: u16) -> Vec<u8> {
+            let mut out = ctrl(5, 2);
+            out.extend_from_slice(&v.to_be_bytes());
+            out
+        }
+        fn u32v(v: u32) -> Vec<u8> {
+            let mut out = ctrl(6, 4);
+            out.extend_from_slice(&v.to_be_bytes());
+            out
+        }
+        fn u64v(v: u64) -> Vec<u8> {
+            let mut out = ctrl(9, 8);
+            out.extend_from_slice(&v.to_be_bytes());
+            out
+        }
+        fn map(pairs: &[(&str, Vec<u8>)]) -> Vec<u8> {
+            let mut out = ctrl(7, pairs.len() as u8);
+            for (k, v) in pairs {
+                out.extend_from_slice(&utf8(k));
+                out.extend_from_slice(v);
+            }
+            out
+        }
+
+        let mut blob = vec![0, 0, 1, 0, 0, 1]; // 搜索树：1 节点，record_size=24
+        blob.extend_from_slice(&[0u8; 16]); // 数据段分隔符
+        blob.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        blob.extend_from_slice(&map(&[
+            ("node_count", u32v(1)),
+            ("record_size", u16v(24)),
+            ("ip_version", u16v(6)),
+            ("database_type", utf8("Test")),
+            ("languages", {
+                let mut out = ctrl(11, 1);
+                out.extend_from_slice(&utf8("en"));
+                out
+            }),
+            ("binary_format_major_version", u16v(2)),
+            ("binary_format_minor_version", u16v(0)),
+            ("build_epoch", u64v(0)),
+            ("description", map(&[("en", utf8("Test"))])),
+        ]));
+        blob
+    }
+
+    async fn test_server(
+        enable_ipv6_aaaa: bool,
+        upstream: SocketAddr,
+        hosts_v4: Option<HashMap<String, Vec<Ipv4Addr>>>,
+        hosts_v6: Option<HashMap<String, Vec<Ipv6Addr>>>,
+        cache: Option<DnsCache>,
+    ) -> Arc<DnsServer> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream = vec![upstream];
+
+        Arc::new(DnsServer {
+            socket,
+            special_upstream: None,
+            domestic_upstream: upstream.clone(),
+            foreign_upstream: upstream,
+            mmdb: Reader::from_source(minimal_mmdb()).unwrap(),
+            special_suffixes: None,
+            cache,
+            timeout: Duration::from_millis(50),
+            enable_ipv6_aaaa,
+            gfw_checker: None,
+            force_foreign: None,
+            force_domestic: None,
+            hosts_v4,
+            hosts_v6,
+            mark_sites: None,
+            adblock_checker: None,
+            domestic_countries: vec!["CN".to_string()],
+            pollution_checker: None,
+            task_guard: Arc::new(TaskGuard::new()),
+            trust_domestic_nodata_reply: false,
+            max_in_flight: 16,
+            ipv4_only_domains: Some(vec!["example.com".to_string()]),
+            in_flight: AtomicUsize::new(0),
+        })
+    }
+
+    async fn ask(server: &DnsServer, name: &str, qtype: RecordType) -> Message {
+        let mut query = Message::new();
+        query.set_id(0x1234);
+        query.set_recursion_desired(true);
+        query.add_query(Query::query(Name::from_ascii(name).unwrap(), qtype));
+        let request = query.to_vec().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = client.local_addr().unwrap();
+        let clean_domain = crate::domain_utils::canonical_domain(name);
+
+        let ctx = RequestContext {
+            kind: match qtype {
+                RecordType::A => AddressQueryKind::A,
+                RecordType::AAAA => AddressQueryKind::Aaaa,
+                _ => AddressQueryKind::Https,
+            },
+            request: &request,
+            query_msg: &query,
+            clean_domain: &clean_domain,
+            src,
+        };
+
+        let returned = server.handle_address_request(ctx).await;
+
+        // 必须从套接字读回真实应答：只断言返回值的话，误删 send_to 也测不出来
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+            .await
+            .expect("客户端必须收到应答，不能只有返回值")
+            .unwrap();
+        assert_eq!(&buf[..len], &returned[..], "发给客户端的报文应与返回值一致");
+
+        Message::from_vec(&buf[..len]).unwrap()
+    }
+
+    fn https_response_with_hints() -> Vec<u8> {
+        let mut query = Message::new();
+        query.add_query(Query::query(
+            Name::from_ascii("cached.example.com").unwrap(),
+            RecordType::HTTPS,
+        ));
+        crate::dns_utils::build_https_response(
+            &query,
+            vec![Ipv4Addr::new(1, 2, 3, 4)],
+            vec![Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)],
+            300,
+        )
+    }
+
+    #[tokio::test]
+    async fn test_ipv4_only_precedes_hosts_and_cache() {
+        let mut hosts_v4 = HashMap::new();
+        hosts_v4.insert("example.com".to_string(), vec![Ipv4Addr::new(1, 2, 3, 4)]);
+        let mut hosts_v6 = HashMap::new();
+        hosts_v6.insert(
+            "example.com".to_string(),
+            vec![Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)],
+        );
+
+        // 缓存放另一个同样命中名单、但没有 hosts 条目的域名上：否则 hosts 会先
+        // 拦住请求，缓存那一步根本走不到，也就测不出名单是否早于缓存
+        let cache = DnsCache::new(std::num::NonZeroUsize::new(8).unwrap());
+        cache
+            .put_with_ttl(
+                "cached.example.com",
+                crate::dns_utils::DNS_TYPE_HTTPS,
+                &https_response_with_hints(),
+                300,
+            )
+            .await;
+
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+
+        let server = test_server(
+            true,
+            upstream_addr,
+            Some(hosts_v4),
+            Some(hosts_v6),
+            Some(cache),
+        )
+        .await;
+
+        // hosts 与缓存两条路径都不能盖过名单
+        for (name, qtype) in [
+            ("example.com", RecordType::AAAA),
+            ("example.com", RecordType::HTTPS),
+            ("cached.example.com", RecordType::HTTPS),
+        ] {
+            let resp = ask(&server, name, qtype).await;
+            assert_eq!(resp.response_code(), ResponseCode::NoError);
+            assert!(
+                resp.answers().is_empty(),
+                "{name} {qtype:?} 必须返回空应答，而不是 hosts 的地址或缓存里的 hints"
+            );
+        }
+
+        // A 查询必须照旧，走 hosts 拿到配置的 IPv4
+        let resp = ask(&server, "example.com", RecordType::A).await;
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+        assert_eq!(resp.answers().len(), 1);
+        assert_eq!(
+            resp.answers()[0].data().and_then(|d| d.ip_addr()),
+            Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)))
+        );
+
+        // 全程不应有任何上游查询
+        let mut buf = [0u8; 4096];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), upstream.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "命中名单的查询不应发往上游"
+        );
+    }
+
+    /// `enable_ipv6_aaaa = false` 时，名单里的 HTTPS 仍必须被压成 NODATA。
+    ///
+    /// README 明确承诺了这个组合，但全局 AAAA 开关只挡 AAAA 查询；把 HTTPS 抑制
+    /// 误挪到那个开关之后，只有本用例会失败。
+    #[tokio::test]
+    async fn test_ipv4_only_https_suppressed_with_aaaa_globally_disabled() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+
+        let server = test_server(false, upstream_addr, None, None, None).await;
+
+        for (name, qtype) in [
+            ("example.com", RecordType::AAAA),
+            ("example.com", RecordType::HTTPS),
+            ("www.example.com", RecordType::HTTPS),
+        ] {
+            let resp = ask(&server, name, qtype).await;
+            assert_eq!(resp.response_code(), ResponseCode::NoError);
+            assert!(
+                resp.answers().is_empty(),
+                "{name} {qtype:?} 必须返回空应答：全局关 AAAA 不能让 HTTPS 漏出去"
+            );
+        }
+
+        let mut buf = [0u8; 4096];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), upstream.recv_from(&mut buf))
+                .await
+                .is_err(),
+            "命中名单的查询不应发往上游"
+        );
+
+        // 对照：名单外的域名照旧走上游，证明上面的静默不是 mock 本身收不到包
+        let resp = ask(&server, "example.net", RecordType::HTTPS).await;
+        assert_eq!(
+            resp.response_code(),
+            ResponseCode::ServFail,
+            "名单外域名的 HTTPS 应照常走上游（mock 不回包，因此是 SERVFAIL 而非 NODATA）"
+        );
+        tokio::time::timeout(Duration::from_millis(200), upstream.recv_from(&mut buf))
+            .await
+            .expect("名单外域名的 HTTPS 查询必须到达上游")
+            .unwrap();
+    }
+
+    // ========== is_ipv4_only ==========
+
+    fn ipv4_only_list(domains: &[&str]) -> Option<Vec<String>> {
+        Some(domains.iter().map(|d| d.to_string()).collect())
+    }
+
+    #[test]
+    fn test_is_ipv4_only_listed_domain() {
+        let list = ipv4_only_list(&["example.com"]);
+        assert!(is_ipv4_only(AddressQueryKind::Aaaa, "example.com", &list));
+        assert!(is_ipv4_only(AddressQueryKind::Https, "example.com", &list));
+    }
+
+    #[test]
+    fn test_is_ipv4_only_keeps_a() {
+        let list = ipv4_only_list(&["example.com"]);
+        assert!(
+            !is_ipv4_only(AddressQueryKind::A, "example.com", &list),
+            "A 查询必须原样放行"
+        );
+    }
+
+    #[test]
+    fn test_is_ipv4_only_unlisted_domain() {
+        let list = ipv4_only_list(&["example.com"]);
+        assert!(!is_ipv4_only(AddressQueryKind::Aaaa, "example.net", &list));
+        assert!(!is_ipv4_only(AddressQueryKind::Https, "example.net", &list));
+    }
+
+    #[test]
+    fn test_is_ipv4_only_empty_list() {
+        assert!(!is_ipv4_only(AddressQueryKind::Aaaa, "example.com", &None));
+        assert!(!is_ipv4_only(
+            AddressQueryKind::Aaaa,
+            "example.com",
+            &Some(vec![])
+        ));
+    }
+
+    #[test]
+    fn test_is_ipv4_only_subdomain_matches() {
+        let list = ipv4_only_list(&["example.com"]);
+        assert!(is_ipv4_only(
+            AddressQueryKind::Https,
+            "www.example.com",
+            &list
+        ));
+    }
+
+    #[test]
+    fn test_is_ipv4_only_no_false_suffix_match() {
+        let list = ipv4_only_list(&["example.com"]);
+        assert!(
+            !is_ipv4_only(AddressQueryKind::Https, "notexample.com", &list),
+            "badexample.com 不能被 example.com 误伤"
+        );
+    }
 
     // ========== parse_hosts ==========
 
