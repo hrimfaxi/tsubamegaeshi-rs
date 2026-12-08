@@ -70,6 +70,7 @@ get_config() {
 	config_get max_in_flight $1 max_in_flight 1024
 	config_get force_domestic $1 force_domestic ""
 	config_get force_foreign $1 force_foreign ""
+	config_get ipv4_only_domains $1 ipv4_only_domains ""
 }
 
 generate_config() {
@@ -184,6 +185,19 @@ EOF
 		printf "force_foreign_domains = [" >> $CONF_FILE
 		local first=1
 		for domain in $force_foreign; do
+			[ $first -eq 0 ] && printf "," >> $CONF_FILE
+			printf "\"%s\"" "$(toml_escape "$domain")" >> $CONF_FILE
+			first=0
+		done
+		echo "]" >> $CONF_FILE
+	fi
+
+	# IPv4-only domains
+	if [ -n "$ipv4_only_domains" ]; then
+		echo "" >> $CONF_FILE
+		printf "ipv4_only_domains = [" >> $CONF_FILE
+		local first=1
+		for domain in $ipv4_only_domains; do
 			[ $first -eq 0 ] && printf "," >> $CONF_FILE
 			printf "\"%s\"" "$(toml_escape "$domain")" >> $CONF_FILE
 			first=0

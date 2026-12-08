@@ -29,6 +29,10 @@ config tsubamegaeshi-rs 'config'
 	option adblock_fp_rate '0.001'
 
 	# Domain rules
+	# 对指定域名只暴露 IPv4：AAAA 与 HTTPS 查询返回 NODATA（空格分隔，后缀匹配）
+	# 用于上游代理无 IPv6 出口、且客户端用 ECH 隐藏了 SNI 的站点；
+	# 前提：后缀匹配覆盖子域名，每个被匹配到的主机名（含子域名）都必须有自己的可用 A 记录
+	# option ipv4_only_domains 'example.com'
 
 	# 强制走国内 / 国外的域名（空格分隔，后缀匹配，覆盖子域名）
 	# option force_domestic 'miui.com'

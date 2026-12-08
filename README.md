@@ -322,6 +322,7 @@ GFW 的 DNS 污染采用**抢答**（inject）策略——在真实响应到达�
 - 完整支持 AAAA 查询，A 和 AAAA 路由独立决策（AAAA 默认路径不做 GeoIP，只查污染）
 - 内置识别两类 GFW 污染地址：`2001::` 特征地址、借用 Meta 前缀的 Facebook 污染地址
 - 可通过 `enable_ipv6_aaaa = false` 完全关闭 AAAA 查询（直接返回 NODATA，常用于规避 IPv6 不通带来的各种问题）
+- 可通过 `ipv4_only_domains` 只对指定域名关闭 IPv6（AAAA 与 HTTPS 查询都返回 NODATA），其余域名不受影响
 - 监听地址为 IPv6 时自动启用双栈（`v6only=false`），一个端口同时服务 IPv4 和 IPv6 客户端
 
 ### HTTPS (SVCB)
@@ -329,6 +330,25 @@ GFW 的 DNS 污染采用**抢答**（inject）策略——在真实响应到达�
 - 支持 HTTPS (type 65) 查询，路由逻辑与 A/AAAA 一致
 - Hosts 中的 IP 会作为 SVCB `ipv4hint` / `ipv6hint` 返回
 - 国内上游返回的 HTTPS 记录中的全部 hints 都要通过污染检测和 GeoIP 校验，任何一个不合格即转查国外
+- 命中 `ipv4_only_domains` 的域名不返回 HTTPS 记录（NODATA），客户端按 RFC 9460 回退到 A/AAAA；这同时去掉了记录里的 `ech`，SNI 回到明文
+
+#### 为什么需要 `ipv4_only_domains`
+
+透明代理的上游没有 IPv6 出口时，正常路径不受影响：明文 SNI 可被嗅探，代理按域名转发，由上游自己解析 A 记录。
+
+问题出在启用 ECH 的站点：ClientHello 外层 SNI 是 cover name，代理嗅探不到真实域名，只能把目标当作 IP 字面量转发；客户端优先选 IPv6，于是交给上游的是一个 IPv6 字面量，连接必然失败。
+
+如果客户端到本地代理的 TCP 连接已建立，而代理随后才发现 IPv6 上游不可达，客户端可能直接报错，而不是在 TCP 建连阶段尝试 IPv4。
+
+把这些域名写进 `ipv4_only_domains` 后，客户端只拿得到 A 记录，同时 `ech` 消失、SNI 回到明文，代理重新能按域名转发。
+
+```toml
+ipv4_only_domains = ["example.com"]
+```
+
+> **启用条件：每一个被匹配到的主机名都必须有自己的可用 A 记录。** 名单条目按后缀匹配，`example.com` 会连同它所有子域名一起命中，所以要逐个确认子树里没有例外。HTTPS 记录除了地址提示，还能用 AliasMode 把客户端引到另一个服务端点；把这类域名、或本身只有 AAAA 的域名加进来，会让它从"能连"变成"完全连不上"。
+>
+> 已知局限：只影响实际经过本服务的查询（客户端全程走 DoH 时本程序不参与）；NODATA 是本地合成的，不带 NSEC/NSEC3 否定证明、也不继承上游的 AD 位，自行做 DNSSEC 验证的客户端可能拒绝；这些域名失去 `ech` 与 HTTP/3 的 `alpn` 提示，首次访问多一次 A 查询。
 
 ### 缓存
 
@@ -386,6 +406,7 @@ GFW 的 DNS 污染采用**抢答**（inject）策略——在真实响应到达�
 | `mmdb_path` | ✅ | — | MaxMind GeoLite2 国家库路径，启动时加载，缺失/损坏直接退出 |
 | `cache_size` | ✅ | — | 缓存条目数；`0` 关闭缓存 |
 | `enable_ipv6_aaaa` | ✅ | — | `false` 时 AAAA 查询直接返回 NODATA |
+| `ipv4_only_domains` | ➖ | — | 这些域名只暴露 IPv4：AAAA 与 HTTPS 查询返回 NODATA（后缀匹配，覆盖子域名） |
 | `query_timeout_sec` | ➖ | `10` | 单次上游查询超时（秒），必须 > 0 |
 | `max_in_flight` | ➖ | `1024` | 最大并发请求数，超限丢弃，必须 > 0 |
 | `log_level` | ➖ | `info,tsubamegaeshi_rs=debug` | EnvFilter 语法；maxminddb 恒压到 warn |
@@ -449,6 +470,12 @@ cache_size = 4096                     # 0 表示关闭缓存
 
 # ---------- IPv6 ----------【必填】
 enable_ipv6_aaaa = false              # 设为 true 启用 AAAA 查询
+
+# 只对指定域名关闭 IPv6（AAAA 与 HTTPS 查询返回 NODATA），其余域名不受影响。
+# 即使 enable_ipv6_aaaa = false（AAAA 已全局关闭），此名单仍会抑制命中域名的 HTTPS 应答。
+# 用于上游代理无 IPv6 出口、且客户端用 ECH 隐藏了 SNI 的站点。
+# 前提：后缀匹配覆盖子域名，每个被匹配到的主机名（含子域名）都必须有自己的可用 A 记录。
+# ipv4_only_domains = ["example.com"]
 
 # ---------- 超时与并发 ----------
 # query_timeout_sec = 10              # 单次上游查询超时（秒），默认 10，必须 > 0
