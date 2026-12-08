@@ -68,6 +68,8 @@ get_config() {
 	config_get redirect $1 redirect 0
 	config_get disable_ipv6 $1 disable_ipv6 0
 	config_get max_in_flight $1 max_in_flight 1024
+	config_get force_domestic $1 force_domestic ""
+	config_get force_foreign $1 force_foreign ""
 }
 
 generate_config() {

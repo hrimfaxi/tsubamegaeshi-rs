@@ -30,6 +30,10 @@ config tsubamegaeshi-rs 'config'
 
 	# Domain rules
 
+	# 强制走国内 / 国外的域名（空格分隔，后缀匹配，覆盖子域名）
+	# option force_domestic 'miui.com'
+	# option force_foreign 'syncthing.net'
+
 	# Cache
 	option cache_size '4096'
 

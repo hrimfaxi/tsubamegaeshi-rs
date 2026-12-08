@@ -28,6 +28,8 @@ set tsubamegaeshi-rs.config.trust_domestic_nodata_reply='0'
 set tsubamegaeshi-rs.config.redirect='1'
 set tsubamegaeshi-rs.config.disable_ipv6='0'
 set tsubamegaeshi-rs.config.max_in_flight='1024'
+set tsubamegaeshi-rs.config.force_domestic=''
+set tsubamegaeshi-rs.config.force_foreign=''
 
 EOF
 	uci commit tsubamegaeshi-rs
