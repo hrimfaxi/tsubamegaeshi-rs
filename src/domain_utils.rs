@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 /// 规范化域名：去除首尾点号，转小写
 pub fn canonical_domain(domain: &str) -> String {
@@ -8,7 +9,7 @@ pub fn canonical_domain(domain: &str) -> String {
 /// 与 `canonical_domain` 相同，但输入已规范化时借用原串，不分配。
 ///
 /// 调用方传入的域名通常已经是规范形式（查询路径上的 `clean_domain`、
-/// 启动时经 `normalize_domain_list` 处理的名单），此时返回 `Cow::Borrowed`。
+/// 启动时经 `DomainList::new` 处理的名单），此时返回 `Cow::Borrowed`。
 pub fn canonical_domain_cow(domain: &str) -> Cow<'_, str> {
     let trimmed = domain.trim_matches('.');
     if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -40,16 +41,39 @@ pub fn parent_label_suffixes(domain: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// 规范化域名列表，空列表返回 None
-pub fn normalize_domain_list(items: Option<Vec<String>>) -> Option<Vec<String>> {
-    let items: Vec<String> = items
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| canonical_domain(&s))
-        .filter(|s| !s.is_empty())
-        .collect();
+/// 规范化后的域名后缀列表。
+///
+/// 构建时一次性规范化、去空、去重；匹配时逐层父域名查表，是 O(标签数) 次哈希，
+/// 而不是对着名单逐条做后缀比较——名单上千条时两者差一个数量级以上。
+///
+/// 匹配语义与 `domain_matches_suffix_canonical` 一致：条目命中自身及其所有子域名，
+/// 顶级标签条目（`com`）同样生效。
+#[derive(Debug)]
+pub struct DomainList {
+    set: HashSet<String>,
+}
 
-    if items.is_empty() { None } else { Some(items) }
+impl DomainList {
+    /// 从配置里的原始条目构建：规范化、去空、去重。规范化后为空则返回 None，
+    /// 等同于未配置。
+    pub fn new(items: impl IntoIterator<Item = String>) -> Option<Self> {
+        let set: HashSet<String> = items
+            .into_iter()
+            .map(|item| canonical_domain(&item))
+            .filter(|item| !item.is_empty())
+            .collect();
+
+        (!set.is_empty()).then_some(Self { set })
+    }
+
+    /// `domain` 必须已规范化（小写、无首尾点号）。
+    pub fn contains(&self, domain: &str) -> bool {
+        parent_label_suffixes(domain).any(|suffix| self.set.contains(suffix))
+            // 顶级标签不参与逐层遍历，单独补一次，让 `com` 这类条目照样命中
+            || self
+                .set
+                .contains(domain.rsplit('.').next().unwrap_or(domain))
+    }
 }
 
 /// 域名后缀匹配。
@@ -71,6 +95,9 @@ fn domain_matches_suffix(domain: &str, suffix: &str) -> bool {
 }
 
 /// 后缀匹配的内部实现，假设两个输入都已规范化（小写、无尾部点号）。
+///
+/// 生产路径已全部走 `DomainList`；这个逐条比较的版本留作测试里的对照实现。
+#[cfg(test)]
 pub(crate) fn domain_matches_suffix_canonical(domain: &str, suffix: &str) -> bool {
     let d_len = domain.len();
     let s_len = suffix.len();
@@ -113,6 +140,9 @@ fn is_forced(domain: &str, list: &Option<Vec<String>>) -> bool {
 
 /// 检查域名是否匹配强制列表中的任一条目。
 /// 与 `is_forced` 相同，但假设 domain 已规范化，跳过 `canonical_domain` 分配。
+///
+/// 生产路径已全部走 `DomainList`；这个逐条比较的版本留作测试里的对照实现。
+#[cfg(test)]
 pub fn is_forced_canonical(domain: &str, list: &Option<Vec<String>>) -> bool {
     let Some(items) = list else {
         return false;
@@ -274,33 +304,118 @@ mod tests {
         }
     }
 
-    // ========== normalize_domain_list ==========
+    // ========== DomainList ==========
 
-    #[test]
-    fn test_normalize_domain_list_none() {
-        assert_eq!(normalize_domain_list(None), None);
+    fn list(items: &[&str]) -> Option<DomainList> {
+        DomainList::new(items.iter().map(|s| s.to_string()))
     }
 
     #[test]
-    fn test_normalize_domain_list_empty() {
-        assert_eq!(normalize_domain_list(Some(vec![])), None);
+    fn test_domain_list_empty_is_none() {
+        assert!(DomainList::new([]).is_none());
+        assert!(DomainList::new(["".to_string()]).is_none());
+        assert!(DomainList::new(["".to_string(), ".".to_string(), "..".to_string()]).is_none());
     }
 
     #[test]
-    fn test_normalize_domain_list_normalizes_and_filters() {
-        let input = Some(vec![
-            "Example.COM".to_string(),
-            ".test.org.".to_string(),
-            "".to_string(),
-        ]);
-        let expected = Some(vec!["example.com".to_string(), "test.org".to_string()]);
-        assert_eq!(normalize_domain_list(input), expected);
+    fn test_domain_list_normalizes_on_build() {
+        let list = list(&["Example.COM", ".test.org.", ""]).unwrap();
+        assert!(list.contains("example.com"));
+        assert!(list.contains("test.org"));
+        assert!(!list.contains("com"), "空条目必须被丢掉");
     }
 
     #[test]
-    fn test_normalize_domain_list_all_empty_items() {
-        let input = Some(vec!["".to_string(), ".".to_string(), "..".to_string()]);
-        assert_eq!(normalize_domain_list(input), None);
+    fn test_domain_list_dedups() {
+        // 三个大小写变体规范化后是同一个条目，必须只留一份。
+        // 断言条数而不是 contains：contains 对「没去重」也成立，而条数还能
+        // 连带发现规范化失效（三个变体会各留一份）。
+        let list = list(&["example.com", "Example.COM", "EXAMPLE.com"]).unwrap();
+        assert_eq!(list.set.len(), 1, "规范化后的重复条目必须合并");
+        assert!(list.contains("example.com"));
+    }
+
+    #[test]
+    fn test_domain_list_matches_self_and_subdomains() {
+        let list = list(&["example.com"]).unwrap();
+        assert!(list.contains("example.com"));
+        assert!(list.contains("www.example.com"));
+        assert!(list.contains("a.b.example.com"));
+    }
+
+    #[test]
+    fn test_domain_list_no_false_suffix_match() {
+        let list = list(&["example.com"]).unwrap();
+        assert!(!list.contains("notexample.com"));
+        assert!(!list.contains("example.com.cn"));
+        assert!(!list.contains("example.org"));
+        assert!(!list.contains("com"));
+    }
+
+    #[test]
+    fn test_domain_list_matches_top_level_entry() {
+        // 顶级标签条目照样生效，与 domain_matches_suffix_canonical 一致
+        let list = list(&["com"]).unwrap();
+        assert!(list.contains("example.com"));
+        assert!(list.contains("a.b.example.com"));
+        assert!(list.contains("com"));
+        assert!(!list.contains("example.org"));
+    }
+
+    #[test]
+    fn test_domain_list_single_label_query() {
+        let list = list(&["localhost", "example.com"]).unwrap();
+        assert!(list.contains("localhost"));
+        assert!(!list.contains("local"));
+    }
+
+    #[test]
+    fn test_domain_list_empty_query() {
+        let list = list(&["example.com"]).unwrap();
+        assert!(!list.contains(""));
+    }
+
+    /// 集合实现与逐条比较的参照实现必须同结论——包括顶级标签条目、
+    /// 单标签域名、畸形点号这些边界。
+    ///
+    /// 顶级标签条目用 `net` 而不是 `com`：一旦写成 `com`，`a..b.com`、`b.com`、
+    /// `notexample.com` 都会因为 `com` 命中，`a..b.com` 那个条目自身有没有生效
+    /// 就再也测不出来（把 `new` 改成丢弃含 `..` 的条目，测试照样通过）。
+    #[test]
+    fn test_domain_list_matches_linear_reference() {
+        let entries = ["example.com", "net", "localhost", "a..b.com", "test.org"];
+        let set = list(&entries);
+        let linear = Some(entries.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+
+        let cases = [
+            ("example.com", true),
+            ("www.example.com", true),
+            ("a.b.example.com", true),
+            ("notexample.com", false),
+            ("example.com.cn", false),
+            ("example.org", false),
+            ("com", false),
+            ("net", true),
+            ("x.net", true),
+            ("sub.x.net", true),
+            ("localhost", true),
+            ("local", false),
+            ("a..b.com", true),
+            ("b.com", false),
+            ("", false),
+            ("test.org", true),
+            ("sub.test.org", true),
+        ];
+
+        for (probe, expected) in cases {
+            let got = set.as_ref().is_some_and(|l| l.contains(probe));
+            assert_eq!(got, expected, "集合实现结论不符: {probe:?}");
+            assert_eq!(
+                got,
+                is_forced_canonical(probe, &linear),
+                "集合实现与参照实现结论不一致: {probe:?}"
+            );
+        }
     }
 
     // ========== domain_matches_suffix ==========

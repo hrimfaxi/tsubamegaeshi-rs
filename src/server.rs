@@ -25,7 +25,7 @@ use crate::dns_utils::{
     build_aaaa_response, build_nodata_response, build_servfail_response, debug_print_first_ip,
     response_cache_ttl,
 };
-use crate::domain_utils::{canonical_domain, domain_matches_suffix_canonical, is_forced_canonical};
+use crate::domain_utils::{DomainList, canonical_domain};
 use crate::gfwlist::BloomDomainChecker;
 use crate::mark_sites::{CommandNftManager, MarkGroup, MarkSites, NFT_SEM};
 use crate::pollution::{PollutionChecker, PollutionResult, extract_answer_ips};
@@ -57,13 +57,13 @@ pub struct DnsServer {
     pub domestic_upstream: Vec<SocketAddr>,
     pub foreign_upstream: Vec<SocketAddr>,
     pub mmdb: Reader<Vec<u8>>,
-    pub special_suffixes: Option<Vec<String>>,
+    pub special_suffixes: Option<DomainList>,
     pub cache: Option<DnsCache>,
     pub timeout: Duration,
     pub enable_ipv6_aaaa: bool,
     pub gfw_checker: Option<BloomDomainChecker>,
-    pub force_foreign: Option<Vec<String>>,
-    pub force_domestic: Option<Vec<String>>,
+    pub force_foreign: Option<DomainList>,
+    pub force_domestic: Option<DomainList>,
     pub hosts_v4: Option<HashMap<String, Vec<Ipv4Addr>>>,
     pub hosts_v6: Option<HashMap<String, Vec<Ipv6Addr>>>,
     pub mark_sites: Option<MarkSites>,
@@ -74,7 +74,7 @@ pub struct DnsServer {
     pub trust_domestic_nodata_reply: bool,
     pub max_in_flight: usize,
     /// 这些域名一律不暴露 IPv6 地址：AAAA 与 HTTPS 查询直接 NODATA
-    pub ipv4_only_domains: Option<Vec<String>>,
+    pub ipv4_only_domains: Option<DomainList>,
     pub in_flight: AtomicUsize,
 }
 
@@ -532,13 +532,9 @@ async fn foreign_query_filtered(
 /// 两半都要留：`ech` 也可能来自客户端自己的 DoH，那时剥 HTTPS 记录无效，而
 /// AAAA 抑制不依赖客户端怎么处理 `ech`。前提是查询确实经过本服务 —— 客户端
 /// 全程走 DoH 时本程序看不到任何查询。
-fn is_ipv4_only(
-    kind: AddressQueryKind,
-    domain: &str,
-    ipv4_only_list: &Option<Vec<String>>,
-) -> bool {
+fn is_ipv4_only(kind: AddressQueryKind, domain: &str, ipv4_only: &Option<DomainList>) -> bool {
     matches!(kind, AddressQueryKind::Aaaa | AddressQueryKind::Https)
-        && is_forced_canonical(domain, ipv4_only_list)
+        && ipv4_only.as_ref().is_some_and(|list| list.contains(domain))
 }
 
 impl DnsServer {
@@ -802,25 +798,24 @@ impl DnsServer {
 
     pub async fn forward_by_static_rules(&self, ctx: &RequestContext<'_>) -> Option<Vec<u8>> {
         if let (Some(suffixes), Some(upstreams)) = (&self.special_suffixes, &self.special_upstream)
+            && suffixes.contains(ctx.clean_domain)
         {
-            for suffix in suffixes {
-                if domain_matches_suffix_canonical(ctx.clean_domain, suffix) {
-                    debug!(
-                        "[{}] {} -> dnsmasq",
-                        ctx.kind.special_tag(),
-                        ctx.clean_domain
-                    );
+            debug!(
+                "[{}] {} -> dnsmasq",
+                ctx.kind.special_tag(),
+                ctx.clean_domain
+            );
 
-                    let resp = self
-                        .forward_and_cache(ctx, upstreams, ctx.kind.special_tag())
-                        .await;
+            let resp = self
+                .forward_and_cache(ctx, upstreams, ctx.kind.special_tag())
+                .await;
 
-                    return Some(resp);
-                }
-            }
+            return Some(resp);
         }
 
-        if is_forced_canonical(ctx.clean_domain, &self.force_domestic) {
+        if let Some(list) = &self.force_domestic
+            && list.contains(ctx.clean_domain)
+        {
             debug!(
                 "[{}] {} -> {:?}",
                 ctx.kind.force_domestic_tag(),
@@ -835,7 +830,9 @@ impl DnsServer {
             return Some(resp);
         }
 
-        if is_forced_canonical(ctx.clean_domain, &self.force_foreign) {
+        if let Some(list) = &self.force_foreign
+            && list.contains(ctx.clean_domain)
+        {
             debug!(
                 "[{}] {} -> {:?}",
                 ctx.kind.force_foreign_tag(),
@@ -1620,7 +1617,7 @@ mod tests {
             task_guard: Arc::new(TaskGuard::new()),
             trust_domestic_nodata_reply: false,
             max_in_flight: 16,
-            ipv4_only_domains: Some(vec!["example.com".to_string()]),
+            ipv4_only_domains: DomainList::new(["example.com".to_string()]),
             in_flight: AtomicUsize::new(0),
         })
     }
@@ -1789,8 +1786,8 @@ mod tests {
 
     // ========== is_ipv4_only ==========
 
-    fn ipv4_only_list(domains: &[&str]) -> Option<Vec<String>> {
-        Some(domains.iter().map(|d| d.to_string()).collect())
+    fn ipv4_only_list(domains: &[&str]) -> Option<DomainList> {
+        DomainList::new(domains.iter().map(|d| d.to_string()))
     }
 
     #[test]
@@ -1819,11 +1816,9 @@ mod tests {
     #[test]
     fn test_is_ipv4_only_empty_list() {
         assert!(!is_ipv4_only(AddressQueryKind::Aaaa, "example.com", &None));
-        assert!(!is_ipv4_only(
-            AddressQueryKind::Aaaa,
-            "example.com",
-            &Some(vec![])
-        ));
+        // 空列表在构建期就归成 None，这里再确认一次「有值但不含」也不命中
+        let empty = ipv4_only_list(&["other.com"]);
+        assert!(!is_ipv4_only(AddressQueryKind::Aaaa, "example.com", &empty));
     }
 
     #[test]
