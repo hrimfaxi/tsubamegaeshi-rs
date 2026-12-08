@@ -327,8 +327,11 @@ mod tests {
 
     #[test]
     fn test_domain_list_dedups() {
-        // 去重后大小写变体只留一份；contains 的结果不受影响
+        // 三个大小写变体规范化后是同一个条目，必须只留一份。
+        // 断言条数而不是 contains：contains 对「没去重」也成立，而条数还能
+        // 连带发现规范化失效（三个变体会各留一份）。
         let list = list(&["example.com", "Example.COM", "EXAMPLE.com"]).unwrap();
+        assert_eq!(list.set.len(), 1, "规范化后的重复条目必须合并");
         assert!(list.contains("example.com"));
     }
 
@@ -374,33 +377,41 @@ mod tests {
 
     /// 集合实现与逐条比较的参照实现必须同结论——包括顶级标签条目、
     /// 单标签域名、畸形点号这些边界。
+    ///
+    /// 顶级标签条目用 `net` 而不是 `com`：一旦写成 `com`，`a..b.com`、`b.com`、
+    /// `notexample.com` 都会因为 `com` 命中，`a..b.com` 那个条目自身有没有生效
+    /// 就再也测不出来（把 `new` 改成丢弃含 `..` 的条目，测试照样通过）。
     #[test]
     fn test_domain_list_matches_linear_reference() {
-        let entries = ["example.com", "com", "localhost", "a..b.com", "test.org"];
+        let entries = ["example.com", "net", "localhost", "a..b.com", "test.org"];
         let set = list(&entries);
         let linear = Some(entries.iter().map(|s| s.to_string()).collect::<Vec<_>>());
 
-        let probes = [
-            "example.com",
-            "www.example.com",
-            "a.b.example.com",
-            "notexample.com",
-            "example.com.cn",
-            "example.org",
-            "com",
-            "net",
-            "localhost",
-            "local",
-            "a..b.com",
-            "b.com",
-            "",
-            "test.org",
-            "sub.test.org",
+        let cases = [
+            ("example.com", true),
+            ("www.example.com", true),
+            ("a.b.example.com", true),
+            ("notexample.com", false),
+            ("example.com.cn", false),
+            ("example.org", false),
+            ("com", false),
+            ("net", true),
+            ("x.net", true),
+            ("sub.x.net", true),
+            ("localhost", true),
+            ("local", false),
+            ("a..b.com", true),
+            ("b.com", false),
+            ("", false),
+            ("test.org", true),
+            ("sub.test.org", true),
         ];
 
-        for probe in probes {
+        for (probe, expected) in cases {
+            let got = set.as_ref().is_some_and(|l| l.contains(probe));
+            assert_eq!(got, expected, "集合实现结论不符: {probe:?}");
             assert_eq!(
-                set.as_ref().is_some_and(|l| l.contains(probe)),
+                got,
                 is_forced_canonical(probe, &linear),
                 "集合实现与参照实现结论不一致: {probe:?}"
             );
