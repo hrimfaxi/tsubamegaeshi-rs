@@ -1,4 +1,4 @@
-use crate::domain_utils::canonical_domain;
+use crate::domain_utils::{canonical_domain, canonical_domain_cow, parent_label_suffixes};
 use anyhow::{Result, anyhow, bail};
 use bloomfilter::Bloom;
 use std::collections::HashSet;
@@ -90,18 +90,10 @@ impl AdblockChecker {
     }
 
     pub fn check(&self, domain: &str) -> bool {
-        let domain = canonical_domain(domain);
-        let parts: Vec<&str> = domain.split('.').collect();
+        let domain = canonical_domain_cow(domain);
 
-        for i in 0..parts.len().saturating_sub(1) {
-            let candidate = parts[i..].join(".");
-
-            if self.bloom.check(&candidate) && self.exact.contains(&candidate) {
-                return true;
-            }
-        }
-
-        false
+        parent_label_suffixes(&domain)
+            .any(|candidate| self.bloom.check(candidate) && self.exact.contains(candidate))
     }
 }
 
@@ -325,5 +317,18 @@ mod tests {
     fn test_checker_parent_not_hit() {
         let checker = AdblockChecker::new(&["ads.test.org".to_string()], 0.001).unwrap();
         assert!(!checker.check("test.org"));
+    }
+
+    #[test]
+    fn test_checker_case_insensitive() {
+        let checker = AdblockChecker::new(&["Example.COM".to_string()], 0.001).unwrap();
+        assert!(checker.check("example.com"));
+        assert!(checker.check("WWW.Example.COM"));
+    }
+
+    #[test]
+    fn test_checker_trailing_dot() {
+        let checker = AdblockChecker::new(&["example.com".to_string()], 0.001).unwrap();
+        assert!(checker.check("www.example.com."));
     }
 }

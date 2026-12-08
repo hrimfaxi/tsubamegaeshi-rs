@@ -1,9 +1,54 @@
+use std::borrow::Cow;
+
 /// 规范化域名：去除首尾点号，转小写
 pub fn canonical_domain(domain: &str) -> String {
-    domain
-        .trim_start_matches('.')
-        .trim_end_matches('.')
-        .to_ascii_lowercase()
+    canonical_domain_cow(domain).into_owned()
+}
+
+/// 与 `canonical_domain` 相同，但输入已规范化时借用原串，不分配。
+///
+/// 调用方传入的域名通常已经是规范形式（查询路径上的 `clean_domain`、
+/// 启动时经 `normalize_domain_list` 处理的名单），此时返回 `Cow::Borrowed`。
+pub fn canonical_domain_cow(domain: &str) -> Cow<'_, str> {
+    let trimmed = domain.trim_matches('.');
+    if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+/// 依次产出 `domain` 自身及各级父域名，跳过最后一级标签（顶级域）。
+///
+/// 产出的是原串的切片，不分配——需要逐层查表的场景用它，不要自己
+/// `split('.').collect()` 再 `join(".")`。
+///
+/// `domain` 必须已规范化（小写、无首尾点号），否则大小写和点号都会影响结果。
+///
+/// ```
+/// // example.com -> ["example.com"]（不产出 "com"）
+/// // a.b.example.com -> ["a.b.example.com", "b.example.com", "example.com"]
+/// ```
+pub fn parent_label_suffixes(domain: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let current = &domain[start..];
+        // 不带点号就是最后一级标签，到此为止
+        match current.find('.') {
+            Some(pos) => {
+                start += pos + 1;
+                Some(current)
+            }
+            None => {
+                done = true;
+                None
+            }
+        }
+    })
 }
 
 /// 规范化域名列表，空列表返回 None
@@ -167,6 +212,77 @@ mod tests {
     #[test]
     fn test_canonical_domain_only_dot() {
         assert_eq!(canonical_domain("."), "");
+    }
+
+    // ========== canonical_domain_cow ==========
+
+    #[test]
+    fn test_canonical_domain_cow_borrows_when_canonical() {
+        let domain = "example.com";
+        assert!(matches!(
+            canonical_domain_cow(domain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn test_canonical_domain_cow_owns_when_uppercase() {
+        assert_eq!(canonical_domain_cow("Example.COM"), "example.com");
+        assert!(matches!(
+            canonical_domain_cow("Example.COM"),
+            std::borrow::Cow::Owned(_)
+        ));
+    }
+
+    #[test]
+    fn test_canonical_domain_cow_trims_dots_without_allocating() {
+        // 去点号不需要重新分配：借用的是原串的子切片
+        let domain = ".example.com.";
+        let got = canonical_domain_cow(domain);
+        assert_eq!(got, "example.com");
+        assert!(matches!(got, std::borrow::Cow::Borrowed(_)));
+    }
+
+    // ========== parent_label_suffixes ==========
+
+    fn suffixes(domain: &str) -> Vec<&str> {
+        parent_label_suffixes(domain).collect()
+    }
+
+    #[test]
+    fn test_parent_label_suffixes_skips_tld() {
+        assert_eq!(suffixes("example.com"), vec!["example.com"]);
+    }
+
+    #[test]
+    fn test_parent_label_suffixes_walks_all_levels() {
+        assert_eq!(
+            suffixes("a.b.example.com"),
+            vec!["a.b.example.com", "b.example.com", "example.com"]
+        );
+    }
+
+    #[test]
+    fn test_parent_label_suffixes_single_label() {
+        assert!(suffixes("localhost").is_empty());
+        assert!(suffixes("").is_empty());
+    }
+
+    #[test]
+    fn test_parent_label_suffixes_empty_labels() {
+        // canonical_domain 不折叠连续点号，产出仍与逐级 split/join 一致
+        assert_eq!(suffixes("a..b.com"), vec!["a..b.com", ".b.com", "b.com"]);
+    }
+
+    #[test]
+    fn test_parent_label_suffixes_borrows_slices() {
+        // 产出的每一段都必须是原串的切片，不能是拼出来的新 String
+        let domain = "a.b.example.com";
+        let base = domain.as_ptr() as usize;
+        for s in parent_label_suffixes(domain) {
+            let offset = s.as_ptr() as usize - base;
+            assert_eq!(&domain[offset..offset + s.len()], s);
+        }
     }
 
     // ========== normalize_domain_list ==========
