@@ -1,4 +1,4 @@
-use crate::domain_utils::canonical_domain;
+use crate::domain_utils::{canonical_domain, canonical_domain_cow, parent_label_suffixes};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -91,17 +91,9 @@ impl BloomDomainChecker {
     }
 
     pub fn check(&self, domain: &str) -> bool {
-        let domain = canonical_domain(domain);
-        let parts: Vec<&str> = domain.split('.').collect();
+        let domain = canonical_domain_cow(domain);
 
-        for i in 0..parts.len().saturating_sub(1) {
-            let key = parts[i..].join(".");
-            if self.filter.check(&key) {
-                return true;
-            }
-        }
-
-        false
+        parent_label_suffixes(&domain).any(|key| self.filter.check(key))
     }
 }
 
@@ -258,5 +250,12 @@ mod tests {
     fn test_bloom_deep_subdomain_hit() {
         let checker = BloomDomainChecker::new(&["github.com".to_string()], 0.001).unwrap();
         assert!(checker.check("a.b.github.com"));
+    }
+
+    #[test]
+    fn test_bloom_case_insensitive() {
+        let checker = BloomDomainChecker::new(&["Google.COM".to_string()], 0.001).unwrap();
+        assert!(checker.check("google.com"));
+        assert!(checker.check("WWW.Google.COM"));
     }
 }
