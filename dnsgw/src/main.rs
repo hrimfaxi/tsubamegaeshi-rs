@@ -14,9 +14,9 @@ use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "doh",
+    name = "dnsgw",
     version,
-    about = "RFC 8484 DNS-over-HTTPS 前置网关（配合 tsubamegaeshi-rs 使用）",
+    about = "DNS-over-HTTPS / DNS-over-TLS 前置网关（配合 tsubamegaeshi-rs 使用）",
     after_help = "已知偏差：RFC 8484 §6 要求 DoH 服务端忽略客户端声明的 EDNS UDP 载荷大小，\n\
                   本服务目前原样转发（不改写请求里的 OPT）。"
 )]
@@ -199,7 +199,7 @@ fn apply_overrides(config: &mut Config, cli: &Cli) {
 }
 
 fn init_logging(level: &str) {
-    let filter = tracing_subscriber::EnvFilter::new(format!("doh={level},warn"));
+    let filter = tracing_subscriber::EnvFilter::new(format!("dnsgw={level},warn"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -212,7 +212,7 @@ mod tests {
     use super::*;
 
     fn cli(args: &[&str]) -> Cli {
-        Cli::try_parse_from(std::iter::once("doh").chain(args.iter().copied())).unwrap()
+        Cli::try_parse_from(std::iter::once("dnsgw").chain(args.iter().copied())).unwrap()
     }
 
     #[test]

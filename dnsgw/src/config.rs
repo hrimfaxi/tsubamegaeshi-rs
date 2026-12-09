@@ -447,7 +447,7 @@ mod tests {
     fn write_temp_config(tag: &str, content: &str) -> std::path::PathBuf {
         use std::io::Write;
 
-        let path = std::env::temp_dir().join(format!("doh-{tag}-{}.toml", std::process::id()));
+        let path = std::env::temp_dir().join(format!("dnsgw-{tag}-{}.toml", std::process::id()));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

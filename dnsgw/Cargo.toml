@@ -1,12 +1,12 @@
 [package]
-name = "doh"
+name = "dnsgw"
 version = "0.1.0"
 edition = "2024"
 authors = ["hrimfaxi <outmatch@gmail.com>"]
-description = "RFC 8484 DNS-over-HTTPS front gateway for tsubamegaeshi-rs"
+description = "DNS-over-HTTPS / DNS-over-TLS front gateway for tsubamegaeshi-rs"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/hrimfaxi/tsubamegaeshi-rs"
-keywords = ["dns", "doh", "rfc8484", "openwrt", "proxy"]
+keywords = ["dns", "doh", "dot", "rfc8484", "proxy"]
 
 [dependencies]
 tokio = { version = "1", features = [

@@ -6,7 +6,7 @@ use std::io::Write;
 
 /// 独占创建临时文件：路径已存在（含符号链接）时报错，而不是把别人截断
 pub fn write_temp_file(tag: &str, extension: &str, content: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("doh-{tag}-{}.{extension}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("dnsgw-{tag}-{}.{extension}", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

@@ -1,4 +1,4 @@
-# doh 配置示例
+# dnsgw 配置示例
 #
 # 全部字段可省略；省略时用内置默认值。未知字段会被拒绝（拼错即报错）。
 # 命令行参数（--listen / --path / --upstream / --log-level）优先级高于本文件。
@@ -27,25 +27,25 @@ body_read_timeout_ms = 5000
 # 内置 TLS（rustls，HTTP/1.1 + HTTP/2，EC 与 RSA 私钥都支持）。
 # acme.sh 产出的 PEM 直接用：
 #
-#   acme.sh --issue -d doh.example.com --standalone        # 或 --webroot / --dns
-#   acme.sh --install-cert -d doh.example.com --ecc \
-#     --fullchain-file /etc/doh/fullchain.pem \
-#     --key-file       /etc/doh/privkey.pem \
-#     --reloadcmd      "systemctl restart doh"
+#   acme.sh --issue -d dns.example.com --standalone        # 或 --webroot / --dns
+#   acme.sh --install-cert -d dns.example.com --ecc \
+#     --fullchain-file /etc/dnsgw/fullchain.pem \
+#     --key-file       /etc/dnsgw/privkey.pem \
+#     --reloadcmd      "systemctl restart dnsgw"
 #
 # 关于续签：SIGHUP 会重读 cert_file / key_file，但 systemd 单元里证书是通过
 # LoadCredential 交付的（启动时的快照），所以那种部署要用 restart；直接读
-# /etc/doh 下文件时（例如手工运行）SIGHUP 即可零中断生效。
+# /etc/dnsgw 下文件时（例如手工运行）SIGHUP 即可零中断生效。
 enabled = false
-# cert_file = "/etc/doh/fullchain.pem"
-# key_file  = "/etc/doh/privkey.pem"
+# cert_file = "/etc/dnsgw/fullchain.pem"
+# key_file  = "/etc/dnsgw/privkey.pem"
 
 [dot]
 # 同时提供 DoT（RFC 7858）——Android 的「私人 DNS」填主机名走的就是这条。
 # 需要先启用 [tls]（同一份证书），并且监听 853 端口。
 # 在 Android 里：设置 → 网络和互联网 → 私人 DNS → 填 dogyun.example.com（不带端口和路径）
 # 注意 853 是特权端口（<1024）：systemd 部署要给 AmbientCapabilities=CAP_NET_BIND_SERVICE，
-# 见 contrib/doh.service。
+# 见 contrib/dnsgw.service。
 # 注意访问控制：DoT 没有 HTTP 头，[auth] 的 Basic 认证与 secret_path 对它都不生效，
 # 只有 allowed_cidrs 会作用于 DoT 连接。开了 basic 却没配 allowed_cidrs 时
 # 程序会拒绝启动（否则 DoT 等于对公网开放解析）。

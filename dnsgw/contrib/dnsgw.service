@@ -1,5 +1,5 @@
 [Unit]
-Description=doh - RFC 8484 DNS-over-HTTPS front gateway
+Description=dnsgw - DNS-over-HTTPS / DNS-over-TLS front gateway
 Documentation=https://github.com/hrimfaxi/tsubamegaeshi-rs
 After=network-online.target
 Wants=network-online.target
@@ -9,21 +9,21 @@ Type=simple
 
 # 配置与证书都属于凭据（配置里有 Basic 密码 / secret_path，私钥更是）。
 # 源文件保持 root:root 0600 即可：LoadCredential 会把它们复制进本单元的
-# 凭据目录，服务只读那份副本，DynamicUser 不需要对 /etc/doh 有任何权限。
-# %d 展开为凭据目录（/run/credentials/doh.service）。
+# 凭据目录，服务只读那份副本，DynamicUser 不需要对 /etc/dnsgw 有任何权限。
+# %d 展开为凭据目录（/run/credentials/dnsgw.service）。
 #
 # 明文反代部署（[tls] enabled = false）时删掉下面两条证书凭据与 --cert/--key。
-LoadCredential=doh.toml:/etc/doh/config.toml
-LoadCredential=fullchain.pem:/etc/doh/fullchain.pem
-LoadCredential=privkey.pem:/etc/doh/privkey.pem
+LoadCredential=dnsgw.toml:/etc/dnsgw/config.toml
+LoadCredential=fullchain.pem:/etc/dnsgw/fullchain.pem
+LoadCredential=privkey.pem:/etc/dnsgw/privkey.pem
 
 # 凭据是**启动时**复制的快照，acme.sh 续签后要重启才能生效（SIGHUP 只会
 # 重读这份旧快照）。acme.sh 侧：
 #   acme.sh --install-cert -d example.com --ecc \
-#     --fullchain-file /etc/doh/fullchain.pem \
-#     --key-file /etc/doh/privkey.pem \
-#     --reloadcmd "systemctl restart doh"
-ExecStart=/usr/local/bin/doh --config %d/doh.toml --cert %d/fullchain.pem --key %d/privkey.pem
+#     --fullchain-file /etc/dnsgw/fullchain.pem \
+#     --key-file /etc/dnsgw/privkey.pem \
+#     --reloadcmd "systemctl restart dnsgw"
+ExecStart=/usr/local/bin/dnsgw --config %d/dnsgw.toml --cert %d/fullchain.pem --key %d/privkey.pem
 
 # 配置由主程序在启动时校验，有误就以非零退出。不加 ExecStartPre=--check：
 # 预检失败同样算服务失败，照样触发下面的重试，只是把校验做了两遍。

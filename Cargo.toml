@@ -42,5 +42,5 @@ strip = true         # 自动 strip
 panic = "abort"      # 去掉 panic unwind 逻辑
 
 [workspace]
-members = ["doh"]
+members = ["dnsgw"]
 resolver = "3"

@@ -140,7 +140,7 @@ fn log_startup(settings: &Settings) {
         timeout_ms = settings.upstream.timeout.as_millis() as u64,
         tcp_fallback = settings.upstream.tcp_fallback,
         auth = ?settings.auth.mode,
-        "doh 已启动"
+        "dnsgw 已启动"
     );
 
     // 只说明 allowed_cidrs 检查的是哪一层，不按 TLS 开关推断拓扑：
@@ -162,7 +162,7 @@ async fn serve_plaintext(settings: Settings, app: Arc<App>) -> anyhow::Result<()
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
-    tracing::info!("doh 已退出");
+    tracing::info!("dnsgw 已退出");
     Ok(())
 }
 
@@ -190,7 +190,7 @@ async fn serve_tls(
         .serve(router_with(app).into_make_service_with_connect_info::<SocketAddr>())
         .await?;
 
-    tracing::info!("doh 已退出");
+    tracing::info!("dnsgw 已退出");
     Ok(())
 }
 
@@ -330,7 +330,7 @@ async fn authorize(
             if app.settings.auth.www_authenticate {
                 response.headers_mut().insert(
                     WWW_AUTHENTICATE,
-                    HeaderValue::from_static("Basic realm=\"doh\""),
+                    HeaderValue::from_static("Basic realm=\"dnsgw\""),
                 );
             }
             response
@@ -772,7 +772,7 @@ mod tests {
         use std::io::Write;
 
         let path =
-            std::env::temp_dir().join(format!("doh-{tag}-{}.{extension}", std::process::id()));
+            std::env::temp_dir().join(format!("dnsgw-{tag}-{}.{extension}", std::process::id()));
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

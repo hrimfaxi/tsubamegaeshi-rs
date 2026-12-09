@@ -4,7 +4,7 @@
 
 燕返 (Tsubame Gaeshi) — 轻量级 DNS 分流工具，专为 OpenWrt 设计，Rust 实现。单二进制，无 C 依赖，无 OpenSSL。
 
-仓库是 workspace，含两个包：根包 `tsubamegaeshi-rs`（DNS 分流主程序）与 `doh/`（RFC 8484 DoH 前置网关，见下文「doh」一节）。
+仓库是 workspace，含两个包：根包 `tsubamegaeshi-rs`（DNS 分流主程序）与 `dnsgw/`（DoH / DoT 前置网关，见下文「dnsgw」一节）。
 
 ## 构建与测试
 
@@ -13,12 +13,12 @@ cargo build                          # debug 构建（只构建根包）
 cargo build --release                # 体积优化 (opt-level "z", LTO, strip, panic=abort)
 cargo test                           # 运行根包的单元测试（各模块内联 #[cfg(test)]）
 cargo test -- <module_name>          # 运行单个模块的测试，如 `cargo test -- cache`
-cargo test --workspace               # 根包 + doh 一起测
+cargo test --workspace               # 根包 + dnsgw 一起测
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check           # 格式检查
 ```
 
-`cargo build` / `cargo test` 不带 `--workspace` 时**只作用于根包**，OpenWrt 脚本与 Makefile 因此不会顺带构建 `doh`。CI 用的是 `--all`（即 `--workspace`），两边都会跑到——**但 MIPS 目标除外**：`doh` 依赖 rustls/ring，ring 的 perlasm 只有 x86 / x86_64 / arm / aarch64 四个后端，**MIPS 明确不支持**（aws-lc-rs 同样不支持，且目标覆盖更窄），所以那四个矩阵项只构建 / lint 根包（见 `release.yml` 的 `packages` 字段）。OpenWrt 上只部署主程序，不部署 `doh`。
+`cargo build` / `cargo test` 不带 `--workspace` 时**只作用于根包**，OpenWrt 脚本与 Makefile 因此不会顺带构建 `dnsgw`。CI 用的是 `--all`（即 `--workspace`），两边都会跑到——**但 MIPS 目标除外**：`dnsgw` 依赖 rustls/ring，ring 的 perlasm 只有 x86 / x86_64 / arm / aarch64 四个后端，**MIPS 明确不支持**（aws-lc-rs 同样不支持，且目标覆盖更窄），所以那四个矩阵项只构建 / lint 根包（见 `release.yml` 的 `packages` 字段）。OpenWrt 上只部署主程序，不部署 `dnsgw`。
 
 OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开发不需要。
 
@@ -88,9 +88,9 @@ OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开�
 - **`in_flight` 计数器**（server.rs:77 字段，读取在 `run()`）使用 relaxed 原子序 + RAII guard 递减——防止 tproxy 成环时打满服务器。
 - **IPv6 双栈绑定**（server.rs:1309）使用 `socket2` 的 `set_only_v6(false)` 在同一 socket 上同时接受 v4 和 v6。
 
-## doh（DoH 前置网关）
+## dnsgw（DoH / DoT 前置网关）
 
-`doh/` 是独立 crate（workspace 成员），把上游本地分流器（`127.0.0.1:5353`）封装成 RFC 8484 DoH 服务。引入 `axum` / `hyper` 等依赖，因此**刻意不放在根包里**，根二进制的编译图不受影响。
+`dnsgw/` 是独立 crate（workspace 成员），把上游本地分流器（`127.0.0.1:5353`）封装成 RFC 8484 DoH / RFC 7858 DoT 服务。引入 `axum` / `hyper` 等依赖，因此**刻意不放在根包里**，根二进制的编译图不受影响。
 
 | 模块 | 职责 |
 |---|---|
@@ -106,10 +106,10 @@ OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开�
 - **证书按 acme.sh 的产物设计**：PEM 证书链 + PEM 私钥，EC（acme.sh `--ecc` 默认）与 RSA 都支持。`--cert` / `--key` 可覆盖配置里的路径，便于 systemd 把 `LoadCredential` 交付的副本传进来。`--check` 会真的建一次 `RustlsConfig`，所以「证书与私钥不配对 / PEM 损坏」在预检阶段就暴露。
 - **crypto provider 用 ring**（`install_crypto_provider()`）：`axum-server` 用的是 `tls-rustls-no-provider`，provider 要自己装。不选 aws-lc-rs 是因为它需要 cmake、支持的交叉目标更少；代价是 ring 没有后量子密钥交换，而且 ring 自己的汇编也要 C 交叉工具链（CI 里 `cross` 提供，MIPS 目标直接不支持），rustls 0.23.48 起把 `ring::default_provider` 标了 deprecated，代码里显式 `#[allow(deprecated)]` 并注明取舍。
 - **SIGHUP 重载证书**：`serve_signals()` 在 SIGINT / SIGTERM 之外还监听 SIGHUP，收到就 `reload_from_pem_file` 重建配置并原子替换（新连接用新证书，已有连接不受影响）；重载失败只记 error、继续用旧证书。明文模式下也吃掉 SIGHUP（否则 `systemctl reload` 的默认动作会直接杀掉进程），只打一条日志说没有证书可重载。
-- **注意 LoadCredential 与重载的关系**：凭据是**启动时**的快照，acme.sh 续签后 SIGHUP 只会重读旧快照，所以示例单元用 `--reloadcmd "systemctl restart doh"`；只有直接读磁盘文件时才用 SIGHUP 做零中断续签。
+- **注意 LoadCredential 与重载的关系**：凭据是**启动时**的快照，acme.sh 续签后 SIGHUP 只会重读旧快照，所以示例单元用 `--reloadcmd "systemctl restart dnsgw"`；只有直接读磁盘文件时才用 SIGHUP 做零中断续签。
 - **状态码语义**：`GET`/`POST` 之外的任何方法（含 `HEAD`，axum 的 `get()` 默认会顺带处理 HEAD，因此显式 `.head()` 顶掉）→ 405；路径不匹配 → 404；Content-Type 不符 → 415；报文短于 12 字节或不是单问题查询 → 400；超过 `max_body_bytes` → 413（正文为空，不带 axum 的默认错误文本）；读请求体超时（`server.body_read_timeout_ms`）→ 408；上游超时 → 504；上游不可达 / 应答无效 → 502；在途请求达到 `upstream.max_inflight` → 503（立即拒绝，不排队）。**判定顺序是「鉴权 → 过载保护 → 路由」**：满载的 503 只作用于真正的 DoH 路径，不会把 403 / 401 / 404 顶掉——否则调用方与监控会按文档语义误判。但**过载保护在路由之前**，所以已通过鉴权的 DoH 路径上满载时 **503 优先于 405**（方法判断要靠路由，中间件不重复实现一遍）：实测满载时带正确凭据的 `HEAD` / `PUT /dns-query` 都返回 503 而不是 405。
 - **`server.path` / `secret_path` 只接受字面量字符**（字母、数字、`- _ . ~ /`）。axum 把 `{name}` 当捕获模式、`:name` / `*name` 在注册路由时 panic；而鉴权中间件是拿配置字符串与请求路径做**字面**比较来决定 `require_basic` 的，一旦配置成模式，真实路径与之不等 → Basic 鉴权被整条绕过。别为了「支持参数路径」放宽这个白名单。另外校验报错对 `secret_path` 只报字段名与规则，**不回显原值和其中的字符**——它本身就是凭据，一次笔误不能把它写进 stderr / journal。`Config::load` 的 TOML 解析错误同样不能原样透出：toml 的 `Display` 会带出错行的源码片段，类型错误还会把值放进引号里回显（`password = 123456` 漏写引号就是这条路径）。因此只保留「文件名:行:列」，**连 `message()` 都不输出**——它会在类型错误里按 Debug 形式回显值，含转义引号时按引号配对过滤会漏出尾部（实测 `timeout_ms = "fake\"secret-tail"` 能漏出 `secret-tail`）。位置足以让运维自己看那一行。
-- **`auth.allowed_cidrs` 过滤的是 TCP 对端地址**，对端是谁取决于链路：直连（或转发保留源地址）时是客户端，**若转发后看到的是代理地址**，那就是那台代理。**不要按 `tls.enabled` 推断拓扑**——doh 自己终止 TLS 不代表对端就是客户端。看到的是代理地址时，客户端网段限制要配在代理侧（不要信任客户端可自设的 `X-Forwarded-For`）。白名单**不必**覆盖监听地址（运行时比的是 TCP 对端，反代完全可能从别的地址连入，例如 listen `127.0.0.2` 而反代从 `127.0.0.1` 连），因此既不做启动期硬校验，也不按监听地址发条件告警——启动时任何「白名单 vs 监听地址」的推断都会误报正常配置、漏报真正的全 403 配置，只保留一条「过滤的是 TCP 对端」的通用告警。
+- **`auth.allowed_cidrs` 过滤的是 TCP 对端地址**，对端是谁取决于链路：直连（或转发保留源地址）时是客户端，**若转发后看到的是代理地址**，那就是那台代理。**不要按 `tls.enabled` 推断拓扑**——dnsgw 自己终止 TLS 不代表对端就是客户端。看到的是代理地址时，客户端网段限制要配在代理侧（不要信任客户端可自设的 `X-Forwarded-For`）。白名单**不必**覆盖监听地址（运行时比的是 TCP 对端，反代完全可能从别的地址连入，例如 listen `127.0.0.2` 而反代从 `127.0.0.1` 连），因此既不做启动期硬校验，也不按监听地址发条件告警——启动时任何「白名单 vs 监听地址」的推断都会误报正常配置、漏报真正的全 403 配置，只保留一条「过滤的是 TCP 对端」的通用告警。
 - **鉴权只作用于主路径**：中间件里 `require_basic = path == server.path`。未知路径必须放行给路由回 404，否则未带凭据的探测会得到 401，等于暴露「这里有鉴权服务」。IP 白名单则对所有路径生效。
 - **`Cache-Control` 取 Answer / Authority / Additional 的最小 TTL，但跳过 OPT 记录**——OPT 的 TTL 字段装的是扩展 RCODE / 版本 / DO 标志，计入最小值会让几乎所有带 EDNS 的应答变成 `max-age=0`。
 - **否定应答按 RFC 2308 §5 用 SOA `MINIMUM` 封顶**：寿命是 `min(SOA TTL, SOA MINIMUM)`，只看记录 TTL 会把否定结果缓存过久（域名恢复后客户端还看旧答案）。判定条件是「Answer 为空 **或** RCODE 为 NXDOMAIN **或** Answer 里没有所问类型的记录」。前两条不够：RFC 2308 §2.1 允许 NXDOMAIN 的 Answer 段带 CNAME；而 NODATA（别名目标缺少所问类型的记录）也是 Answer 非空 + Authority 有 SOA，只看 Answer 是否为空会把这类否定结果按 CNAME 的 TTL 缓存过久。
@@ -126,16 +126,16 @@ OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开�
 - **`tcp_fallback` 默认关闭**：燕返 只有 UDP 监听（`src/` 里没有任何 `TcpListener`），TC 之后走 TCP 必然 `Connection refused`，默认打开等于把截断应答变成 502。上游换成 unbound / dnsmasq 这类同时监听 TCP 的实现时才打开。
 
 ```bash
-cargo build -p doh --release
-./target/release/doh --config doh/config.example.toml --check    # 只校验配置
-./target/release/doh --config doh/config.example.toml --probe    # 部署检查：真发一次查询
+cargo build -p dnsgw --release
+./target/release/dnsgw --config dnsgw/config.example.toml --check    # 只校验配置
+./target/release/dnsgw --config dnsgw/config.example.toml --probe    # 部署检查：真发一次查询
 ```
 
 `--probe [DOMAIN]` 分别跑一次 UDP 与 TCP 并打印耗时 / RCODE / 记录条数，用来确认超时预算够不够、TCP 重查是不是真的可用（上游没监听 TCP 时会直接给出提示）。退出码来自**一次真实的 `Upstream::query`**（UDP；带 TC 且开了回退时改走 TCP，两段共用一个预算）——即「现在真发一个查询会不会成功」。下面两行 `诊断 UDP` / `诊断 TCP` 是分开跑的、各用独立预算，只用来区分「UDP 慢」和「TCP 不通」，**不参与判定**：两条传输分别通过不代表同一次生产请求能在预算内跑完（例如 UDP 第 25 秒才回截断、TCP 再花 10 秒）。SERVFAIL 之类的真实应答算连通；应答仍带 TC 时会额外提示客户端拿不到完整结果。
 
 ## 配置
 
-TOML 配置文件（默认 `config.toml`）。所有字段见 `config.rs`，校验规则见 `config::Config::validate()`。`contrib/` 目录包含示例配置和 OpenWrt init 脚本。`doh` 的配置是独立的一份，见 `doh/config.example.toml`。
+TOML 配置文件（默认 `config.toml`）。所有字段见 `config.rs`，校验规则见 `config::Config::validate()`。`contrib/` 目录包含示例配置和 OpenWrt init 脚本。`dnsgw` 的配置是独立的一份，见 `dnsgw/config.example.toml`。
 
 ## 开发纪律
 
