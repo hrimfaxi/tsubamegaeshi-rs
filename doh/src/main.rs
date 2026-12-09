@@ -1,8 +1,11 @@
 mod auth;
 mod config;
 mod dns;
+mod dot;
 mod forward;
 mod http;
+#[cfg(test)]
+mod testutil;
 
 use anyhow::Result;
 use clap::Parser;
@@ -74,7 +77,7 @@ async fn main() -> Result<()> {
             http::build_tls_config(tls).await?;
         }
         println!(
-            "配置合法: listen {}, path {}, upstream {}{}",
+            "配置合法: listen {}, path {}, upstream {}{}{}",
             settings.listen,
             settings.path,
             settings.upstream.addr,
@@ -82,6 +85,10 @@ async fn main() -> Result<()> {
                 "，TLS 证书与私钥可用"
             } else {
                 ""
+            },
+            match settings.dot {
+                Some(addr) => format!("，DoT 监听 {addr}"),
+                None => String::new(),
             }
         );
         return Ok(());

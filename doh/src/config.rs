@@ -14,6 +14,7 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 4096;
 pub struct Config {
     pub server: Server,
     pub tls: Tls,
+    pub dot: Dot,
     pub upstream: Upstream,
     pub auth: Auth,
     pub log: Log,
@@ -37,6 +38,14 @@ pub struct Tls {
     pub enabled: bool,
     pub cert_file: String,
     pub key_file: String,
+}
+
+/// 同时提供 DoT（RFC 7858），Android 的「私人 DNS」用这个。需要 [tls]。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Dot {
+    /// 监听地址，例如 "0.0.0.0:853"；不填则不启用 DoT
+    pub listen: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +155,8 @@ pub struct TlsFiles {
 pub struct Settings {
     pub listen: SocketAddr,
     pub tls: Option<TlsFiles>,
+    /// 启用 DoT 时的监听地址
+    pub dot: Option<SocketAddr>,
     pub path: String,
     pub secret_path: Option<String>,
     pub max_body_bytes: usize,
@@ -250,6 +261,34 @@ impl Config {
             );
         }
 
+        // DoT 靠同一份证书，所以必须开 TLS
+        let dot = match self.dot.listen.as_deref() {
+            Some(raw) => {
+                if tls.is_none() {
+                    bail!("dot.listen 需要先启用 [tls]：DoT 用同一份证书");
+                }
+                let dot: SocketAddr = raw
+                    .parse()
+                    .with_context(|| format!("dot.listen 非法: {raw:?}"))?;
+                if dot.port() == 0 {
+                    bail!("dot.listen 的端口不能为 0");
+                }
+                if dot == listen {
+                    bail!("dot.listen 不能与 server.listen 相同");
+                }
+                // DoT 没有 HTTP 头：Basic 认证与 secret_path 对它都不生效，
+                // 没有 IP 白名单就等于对公网开放解析——这种误解必须在启动前拦住
+                if self.auth.mode == "basic" && self.auth.allowed_cidrs.is_empty() {
+                    bail!(
+                        "dot.listen 需要 auth.allowed_cidrs：DoT 没有 HTTP 头，\
+                         Basic 认证与 secret_path 对它都不生效，没有 IP 白名单等于对公网开放解析"
+                    );
+                }
+                Some(dot)
+            }
+            None => None,
+        };
+
         let path = normalize_path(&self.server.path, "server.path", false)?;
         let secret_path = match self.server.secret_path.as_deref() {
             Some(raw) => {
@@ -326,6 +365,7 @@ impl Config {
         Ok(Settings {
             listen,
             tls,
+            dot,
             path,
             secret_path,
             max_body_bytes: self.server.max_body_bytes,
@@ -634,6 +674,62 @@ level = "DEBUG"
             .unwrap_err()
             .to_string();
         assert!(err.contains('{'), "{err}");
+    }
+
+    #[test]
+    fn dot_listen_needs_tls_and_a_real_port() {
+        let cert = write_temp_config("dot-cert", "dummy");
+        let key = write_temp_config("dot-key", "dummy");
+        let with_tls = |dot: &str| {
+            format!(
+                "[server]\nlisten = \"127.0.0.1:8053\"\n[tls]\nenabled = true\n\
+                 cert_file = {:?}\nkey_file = {:?}\n[dot]\nlisten = {dot:?}\n",
+                cert.display().to_string(),
+                key.display().to_string()
+            )
+        };
+
+        // 启用 TLS 且端口合法 → 通过
+        let settings = parse(&with_tls("0.0.0.0:853")).expect("应通过");
+        assert_eq!(settings.dot, Some("0.0.0.0:853".parse().unwrap()));
+
+        // 没开 TLS → 拒绝
+        let err = parse("[dot]\nlisten = \"0.0.0.0:853\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("需要先启用 [tls]"), "{err}");
+
+        // 端口 0 / 与 DoH 端口相同 → 拒绝
+        for (dot, needle) in [
+            ("0.0.0.0:0", "端口不能为 0"),
+            ("127.0.0.1:8053", "不能与 server.listen 相同"),
+        ] {
+            let err = parse(&with_tls(dot)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{dot} -> {err}");
+        }
+
+        // 不填则不启用
+        assert!(
+            parse(&with_tls(""))
+                .unwrap_err()
+                .to_string()
+                .contains("非法"),
+            "空字符串不是合法地址"
+        );
+
+        // 开了 basic 认证却没配白名单：DoT 会变成公开解析器，直接拒绝
+        let text = format!(
+            "[server]\nlisten = \"127.0.0.1:8053\"\n[tls]\nenabled = true\n\
+             cert_file = {:?}\nkey_file = {:?}\n[dot]\nlisten = \"0.0.0.0:853\"\n\
+             [auth]\nmode = \"basic\"\nusername = \"u\"\npassword = \"p\"\n",
+            cert.display().to_string(),
+            key.display().to_string()
+        );
+        let err = parse(&text).unwrap_err().to_string();
+        assert!(err.contains("allowed_cidrs"), "{err}");
+
+        std::fs::remove_file(&cert).ok();
+        std::fs::remove_file(&key).ok();
     }
 
     #[test]

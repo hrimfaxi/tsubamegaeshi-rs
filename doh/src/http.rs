@@ -29,15 +29,102 @@ pub struct App {
     requests: Arc<Semaphore>,
 }
 
+impl App {
+    pub(crate) fn new(settings: &Settings) -> Self {
+        Self {
+            upstream: Upstream::new(settings.upstream.clone()),
+            requests: Arc::new(Semaphore::new(settings.upstream.max_inflight)),
+            settings: settings.clone(),
+        }
+    }
+
+    /// 同时在途请求上限。DoT 的连接数上限也用它。
+    pub(crate) fn max_inflight(&self) -> usize {
+        self.settings.upstream.max_inflight
+    }
+
+    /// 来源 IP 是否放行（DoT 没有 HTTP 头，只能靠这一层做访问控制）
+    pub(crate) fn allows(&self, ip: std::net::IpAddr) -> bool {
+        self.settings.auth.allows(ip)
+    }
+
+    /// 转发一次查询，占用一个在途名额（DoT 与 DoH 共用同一个上限）。
+    pub(crate) async fn query(&self, request: &[u8]) -> Result<Vec<u8>, String> {
+        let _permit = self
+            .requests
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "在途请求已达 max_inflight".to_string())?;
+        self.upstream
+            .query(request)
+            .await
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// 绑定监听端口并启动服务，直到收到 SIGINT / SIGTERM。
 pub async fn serve(settings: Settings) -> anyhow::Result<()> {
     log_startup(&settings);
-    let app = router(settings.clone());
 
-    match settings.tls.clone() {
-        Some(tls) => serve_tls(settings, tls, app).await,
-        None => serve_plaintext(settings, app).await,
+    // DoH 与 DoT 共用这一份 TLS 配置：SIGHUP 重载一次，两种协议同时生效
+    let config = match &settings.tls {
+        Some(tls) => Some(build_tls_config(tls).await?),
+        None => None,
+    };
+    // 先绑再起任务：端口被占用能在启动阶段直接报出来
+    let dot_listener = match settings.dot {
+        Some(addr) => Some(
+            TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("绑定 dot.listen {addr} 失败"))?,
+        ),
+        None => None,
+    };
+
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    let app = assemble(
+        &settings,
+        config.clone(),
+        dot_listener,
+        Arc::clone(&shutdown),
+    );
+
+    let result = match (settings.tls.clone(), config) {
+        (Some(tls), Some(config)) => serve_tls(settings, tls, app, config).await,
+        _ => serve_plaintext(settings, app).await,
+    };
+    // 通知 DoT 停止接受新连接（在途连接随进程退出结束）。
+    // 用 notify_one 而不是 notify_waiters：DoT 循环在「等连接」与「退避」之间
+    // 换的是两个不同的 future，通知若落在两者之间，notify_waiters 会直接丢掉，
+    // DoT 就会继续接受连接。notify_one 把许可存下来，下一次等待立刻返回。
+    // 这里只有一个消费者（dot::serve），所以存一个许可正好。
+    shutdown.notify_one();
+    result
+}
+
+/// 组装运行期状态：**一个** `App` 供 DoH 与 DoT 共用，DoT 监听也在这里拉起。
+///
+/// 生产与测试都走这条路径，这样「两种协议共享同一份并发许可」是被测试锁住的
+/// 装配行为，而不是靠测试自己拼装出来的假设。
+pub(crate) fn assemble(
+    settings: &Settings,
+    config: Option<axum_server::tls_rustls::RustlsConfig>,
+    dot_listener: Option<TcpListener>,
+    shutdown: Arc<tokio::sync::Notify>,
+) -> Arc<App> {
+    let app = Arc::new(App::new(settings));
+
+    if let Some(listener) = dot_listener {
+        let config = config.expect("validate() 保证 dot.listen 只在启用 TLS 时存在");
+        let dot_app = Arc::clone(&app);
+        tokio::spawn(async move {
+            if let Err(error) = crate::dot::serve(listener, config, dot_app, shutdown).await {
+                tracing::error!("DoT 监听退出: {error}");
+            }
+        });
     }
+
+    app
 }
 
 fn log_startup(settings: &Settings) {
@@ -45,6 +132,7 @@ fn log_startup(settings: &Settings) {
     tracing::info!(
         listen = %settings.listen,
         tls = settings.tls.is_some(),
+        dot = settings.dot.map(|addr| addr.to_string()).unwrap_or_else(|| "-".to_string()),
         cert = settings.tls.as_ref().map(|tls| tls.cert_file.display().to_string()).unwrap_or_else(|| "-".to_string()),
         path = %settings.path,
         secret_path_enabled = settings.secret_path.is_some(),
@@ -65,11 +153,11 @@ fn log_startup(settings: &Settings) {
     }
 }
 
-async fn serve_plaintext(settings: Settings, app: Router) -> anyhow::Result<()> {
+async fn serve_plaintext(settings: Settings, app: Arc<App>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(settings.listen).await?;
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        router_with(app).into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
@@ -82,9 +170,9 @@ async fn serve_plaintext(settings: Settings, app: Router) -> anyhow::Result<()> 
 async fn serve_tls(
     settings: Settings,
     tls: crate::config::TlsFiles,
-    app: Router,
+    app: Arc<App>,
+    config: axum_server::tls_rustls::RustlsConfig,
 ) -> anyhow::Result<()> {
-    let config = build_tls_config(&tls).await?;
     // 先绑再建服务：端口占用能在启动阶段直接报出来
     let listener = std::net::TcpListener::bind(settings.listen)?;
     listener.set_nonblocking(true)?;
@@ -99,7 +187,7 @@ async fn serve_tls(
     axum_server::from_tcp_rustls(listener, config)
         .acceptor(acceptor)
         .handle(handle)
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .serve(router_with(app).into_make_service_with_connect_info::<SocketAddr>())
         .await?;
 
     tracing::info!("doh 已退出");
@@ -181,13 +269,14 @@ async fn next_signal(stream: &mut Option<tokio::signal::unix::Signal>) -> bool {
     }
 }
 
+/// 测试用：从 Settings 直接建路由
+#[cfg(test)]
 pub fn router(settings: Settings) -> Router {
-    let state = Arc::new(App {
-        upstream: Upstream::new(settings.upstream.clone()),
-        requests: Arc::new(Semaphore::new(settings.upstream.max_inflight)),
-        settings: settings.clone(),
-    });
+    router_with(Arc::new(App::new(&settings)))
+}
 
+pub fn router_with(state: Arc<App>) -> Router {
+    let settings = &state.settings;
     let mut router = Router::new().route(&settings.path, dns_route());
     if let Some(secret_path) = &settings.secret_path {
         router = router.route(secret_path, dns_route());
@@ -267,6 +356,7 @@ async fn authorize(
     // 访问日志放在中间件里，404 / 405 / 413 这类不进 handler 的请求也能记到。
     // 只记状态码与耗时，不记域名。
     tracing::info!(
+        proto = %"doh",
         client = %peer.ip(),
         status = response.status().as_u16(),
         elapsed_ms = started.elapsed().as_millis() as u64,
@@ -571,6 +661,7 @@ mod tests {
             max_body_bytes: 4096,
             body_read_timeout: Duration::from_millis(5000),
             tls: None,
+            dot: None,
             upstream: UpstreamSettings {
                 addr: upstream,
                 timeout: Duration::from_millis(1000),

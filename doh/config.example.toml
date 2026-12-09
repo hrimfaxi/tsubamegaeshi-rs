@@ -40,6 +40,21 @@ enabled = false
 # cert_file = "/etc/doh/fullchain.pem"
 # key_file  = "/etc/doh/privkey.pem"
 
+[dot]
+# 同时提供 DoT（RFC 7858）——Android 的「私人 DNS」填主机名走的就是这条。
+# 需要先启用 [tls]（同一份证书），并且监听 853 端口。
+# 在 Android 里：设置 → 网络和互联网 → 私人 DNS → 填 dogyun.example.com（不带端口和路径）
+# 注意 853 是特权端口（<1024）：systemd 部署要给 AmbientCapabilities=CAP_NET_BIND_SERVICE，
+# 见 contrib/doh.service。
+# 注意访问控制：DoT 没有 HTTP 头，[auth] 的 Basic 认证与 secret_path 对它都不生效，
+# 只有 allowed_cidrs 会作用于 DoT 连接。开了 basic 却没配 allowed_cidrs 时
+# 程序会拒绝启动（否则 DoT 等于对公网开放解析）。
+# 反过来，auth.mode = "none" 且 allowed_cidrs 为空时，应用层不限制来源：任何能连到
+# 这个端口的客户端都可以拿它查询。端口若对公网可达（监听 0.0.0.0 且没有防火墙拦），
+# 那就是一台**公开解析器**。只自用请给 allowed_cidrs 配上自己的网段，或者用防火墙
+# 限制来源；有意公开部署则保持原样即可。
+# listen = "0.0.0.0:853"
+
 [upstream]
 # 上游本地分流器（tsubamegaeshi-rs）
 addr = "127.0.0.1:5353"

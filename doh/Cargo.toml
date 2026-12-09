@@ -34,6 +34,12 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
     "logging",
 ] }
+# DoT 需要直接做 TLS 握手；默认特性会拉 rustls/aws_lc_rs，显式只留 ring
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "logging",
+    "tls12",
+] }
 hickory-proto = "0.24"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
@@ -47,9 +53,3 @@ ipnet = "2"
 [dev-dependencies]
 # 测试里现场生成自签 CA + 叶证书，不往仓库里塞私钥
 rcgen = "0.14"
-# 默认特性会拉 rustls/aws_lc_rs：测试构建会连 AWS-LC 一起编（要 cmake 和 C 工具链）
-tokio-rustls = { version = "0.26", default-features = false, features = [
-    "ring",
-    "logging",
-    "tls12",
-] }

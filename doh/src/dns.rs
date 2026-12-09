@@ -49,12 +49,30 @@ pub fn question_matches(request: &[u8], response: &[u8]) -> bool {
     }
 }
 
+/// 构造 SERVFAIL 应答：DoT 没有 HTTP 状态码，上游失败时按 DNS 语义回 SERVFAIL。
+///
+/// 保留请求头（含 RD 与事务 ID）与问题段，清空 Answer / Authority / Additional。
+pub fn servfail(request: &[u8]) -> Option<Vec<u8>> {
+    let end = question_end(request)?;
+    let mut response = request[..end].to_vec();
+    response[2] |= 0x80; // QR
+    response[3] = (response[3] & 0xF0) | 0x02; // RCODE = SERVFAIL
+    response[6..12].fill(0);
+    Some(response)
+}
+
 /// 返回 Question 段的 (名字原始字节, qtype+qclass)。
 ///
 /// 名字用**原始字节**比较而不是拼成点分字符串：标签里允许出现 `.` 字节，
 /// 拼串会让「单标签 `a.b`」和「双标签 `a` + `b`」撞成同一个名字。
 /// 同时要求 QDCOUNT 恰好为 1，否则问题段的位置根本不确定。
 fn question_parts(msg: &[u8]) -> Option<(&[u8], &[u8])> {
+    let end = question_end(msg)?;
+    Some((&msg[HEADER_LEN..end - 4], &msg[end - 4..end]))
+}
+
+/// Question 段结束的偏移（名字 + qtype + qclass），要求 QDCOUNT 恰好为 1。
+fn question_end(msg: &[u8]) -> Option<usize> {
     if msg.len() < HEADER_LEN {
         return None;
     }
@@ -77,9 +95,8 @@ fn question_parts(msg: &[u8]) -> Option<(&[u8], &[u8])> {
             return None;
         }
     }
-    let name = &msg[HEADER_LEN..offset];
-    let tail = msg.get(offset..offset.checked_add(4)?)?;
-    Some((name, tail))
+    let end = offset.checked_add(4)?;
+    (end <= msg.len()).then_some(end)
 }
 
 /// 构造一个最小的 A 记录查询报文（ID 0，与 RFC 8484 的建议一致），用于 `--probe`。
