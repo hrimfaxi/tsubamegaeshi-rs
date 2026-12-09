@@ -92,7 +92,12 @@ async fn serve_tls(
     let handle = axum_server::Handle::new();
     tokio::spawn(serve_signals(handle.clone(), config.clone(), tls));
 
+    // TCP_NODELAY：hyper 会把响应头与正文分两次写，小应答在 Nagle + 延迟 ACK
+    // 下会多等接近一个 RTT（实测 DoH 中位 7.75ms vs DoT 3.92ms，差的就是这一下）
+    let acceptor = axum_server::tls_rustls::RustlsAcceptor::new(config.clone())
+        .acceptor(axum_server::accept::NoDelayAcceptor::new());
     axum_server::from_tcp_rustls(listener, config)
+        .acceptor(acceptor)
         .handle(handle)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await?;
