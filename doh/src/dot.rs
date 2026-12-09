@@ -166,10 +166,18 @@ async fn handle_connection(
     }
 }
 
-/// 从 DoH 的 TLS 配置派生 DoT 用的那份：证书与重载来源共用，ALPN 换成 `dot`
+/// 从 DoH 的 TLS 配置派生 DoT 用的那份：证书与重载来源共用，**清掉 ALPN**
+///
+/// RFC 7858 不定义 ALPN；RFC 8310 §8.1 只是说 DoT 双方 MAY 用协议 ID `dot`。
+/// 而 rustls 的行为是：服务端配了 alpn_protocols 而客户端声明了列表且无交集时，
+/// 直接回 no_application_protocol 拒绝握手。实测真实客户端会带非 `dot` 的 ALPN
+/// （阿里云那台上 117.71.57.240 连续被拒、握手失败），DoT 端口因此不可用。
+///
+/// 清空 alpn_protocols 后：客户端不带 ALPN 或带任何值都能连上，只是不协商协议。
+/// 不要为了「只暴露 dot」把它填回去——DoT 靠端口和证书识别，不靠 ALPN。
 fn dot_server_config(base: Arc<rustls::ServerConfig>) -> Arc<rustls::ServerConfig> {
     let mut config = (*base).clone();
-    config.alpn_protocols = vec![b"dot".to_vec()];
+    config.alpn_protocols = Vec::new();
     Arc::new(config)
 }
 
@@ -537,32 +545,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn advertises_only_the_dot_alpn() {
+    async fn accepts_clients_with_any_or_no_alpn() {
         let (addr, ca) = start_dot(settings(answering_upstream().await), "dot-alpn").await;
         let request = query_packet("example.com", 1);
 
-        // 客户端声明 dot → 协商到 dot
+        // 不带 ALPN：最常见的真实客户端（Android 私人 DNS）
+        let (response, negotiated) = dot_query_with_alpn(addr, ca.clone(), &request, Vec::new())
+            .await
+            .expect("不带 ALPN 的客户端必须能连上");
+        assert_eq!(negotiated, None, "不协商任何 ALPN");
+        assert_eq!(dns::transaction_id(&response), Some(1));
+
+        // 声明 dot：能连上（服务端不声明列表，所以不会回选 dot）
         let (response, negotiated) =
             dot_query_with_alpn(addr, ca.clone(), &request, vec![b"dot".to_vec()])
                 .await
                 .expect("声明 dot 的客户端应能连上");
-        assert_eq!(negotiated.as_deref(), Some(b"dot".as_slice()));
+        assert_eq!(negotiated, None);
         assert_eq!(dns::transaction_id(&response), Some(1));
 
-        // 客户端只声明 DoH 的协议 → 握手被拒（no_application_protocol），
-        // 说明 DoT 端口没有把 h2 / http/1.1 暴露出去
-        let error = dot_query_with_alpn(
+        // 声明别的协议：也必须能连上。rustls 在服务端配了列表且无交集时会直接回
+        // no_application_protocol，实测真实客户端带的就是非 dot 的 ALPN。
+        let (response, _) = dot_query_with_alpn(
             addr,
             ca,
             &request,
             vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         )
         .await
-        .expect_err("DoT 端口不该接受 DoH 的 ALPN");
-        assert!(
-            format!("{error}").contains("NoApplicationProtocol"),
-            "{error}"
-        );
+        .expect("DoT 不能因为客户端声明了别的 ALPN 就拒绝握手");
+        assert_eq!(dns::transaction_id(&response), Some(1));
     }
 
     #[tokio::test]
