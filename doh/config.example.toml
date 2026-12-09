@@ -4,9 +4,12 @@
 # 命令行参数（--listen / --path / --upstream / --log-level）优先级高于本文件。
 
 [server]
-# 明文回环模式：必须是回环地址（非回环会被校验拒绝），对外由 Caddy / Nginx
-# 终止 TLS 后转发到这里。明文模式下 Basic 凭据与 DNS 查询都是裸的，
-# 因此不允许直接对外监听。
+# 两种部署方式二选一：
+#
+# 1) 内置 TLS（见下面的 [tls]）：可以直接绑公网地址，例如
+#      listen = "0.0.0.0:8443"
+# 2) 明文反代：必须绑回环（非回环会被校验拒绝），对外由 Caddy / Nginx 终止
+#    TLS 后转发过来。明文模式下 Basic 凭据与 DNS 查询都是裸的。
 listen = "127.0.0.1:8053"
 # DoH 端点路径
 path = "/dns-query"
@@ -21,8 +24,21 @@ max_body_bytes = 4096
 body_read_timeout_ms = 5000
 
 [tls]
-# 内置 TLS 模式尚未实现；启用会直接报错退出
+# 内置 TLS（rustls，HTTP/1.1 + HTTP/2，EC 与 RSA 私钥都支持）。
+# acme.sh 产出的 PEM 直接用：
+#
+#   acme.sh --issue -d doh.example.com --standalone        # 或 --webroot / --dns
+#   acme.sh --install-cert -d doh.example.com --ecc \
+#     --fullchain-file /etc/doh/fullchain.pem \
+#     --key-file       /etc/doh/privkey.pem \
+#     --reloadcmd      "systemctl restart doh"
+#
+# 关于续签：SIGHUP 会重读 cert_file / key_file，但 systemd 单元里证书是通过
+# LoadCredential 交付的（启动时的快照），所以那种部署要用 restart；直接读
+# /etc/doh 下文件时（例如手工运行）SIGHUP 即可零中断生效。
 enabled = false
+# cert_file = "/etc/doh/fullchain.pem"
+# key_file  = "/etc/doh/privkey.pem"
 
 [upstream]
 # 上游本地分流器（tsubamegaeshi-rs）
@@ -53,9 +69,10 @@ mode = "none"
 # password = "change_me_strong_password"
 # 非空时对所有路径生效，与 mode 叠加。
 #
-# 注意语义：本服务只绑回环，TCP 对端恒为本地反代，所以这里过滤的是**反代**，
-# 不是公网客户端。真实客户端的网段限制请写在 Caddy / Nginx 里
-# （不要把客户端可自设的 X-Forwarded-For 当作依据）。
+# 注意语义：这里比的是 **TCP 对端地址**。对端是谁取决于链路——
+# 直连、或转发时保留了源地址，看到的就是客户端；若看到的是代理地址，
+# 客户端网段限制就要配在代理侧，不要把客户端可自设的 X-Forwarded-For
+# 当作依据。
 # 白名单比的是 TCP 对端地址，不必包含 server.listen（反代可能从别的地址连入）。
 # allowed_cidrs = ["127.0.0.1/32"]
 # 401 是否附带 WWW-Authenticate（默认不带，避免暴露服务特征）

@@ -34,6 +34,14 @@ struct Cli {
     #[arg(long)]
     upstream: Option<String>,
 
+    /// 覆盖 tls.cert_file（配合 systemd LoadCredential 使用）
+    #[arg(long)]
+    cert: Option<PathBuf>,
+
+    /// 覆盖 tls.key_file
+    #[arg(long)]
+    key: Option<PathBuf>,
+
     /// 覆盖 log.level（error / warn / info / debug）
     #[arg(long)]
     log_level: Option<String>,
@@ -61,9 +69,20 @@ async fn main() -> Result<()> {
     init_logging(&settings.log_level);
 
     if cli.check {
+        if let Some(tls) = &settings.tls {
+            // 证书与私钥能不能配对、PEM 是否合法，只有真建一次配置才知道
+            http::build_tls_config(tls).await?;
+        }
         println!(
-            "配置合法: listen {}, path {}, upstream {}",
-            settings.listen, settings.path, settings.upstream.addr
+            "配置合法: listen {}, path {}, upstream {}{}",
+            settings.listen,
+            settings.path,
+            settings.upstream.addr,
+            if settings.tls.is_some() {
+                "，TLS 证书与私钥可用"
+            } else {
+                ""
+            }
         );
         return Ok(());
     }
@@ -160,6 +179,12 @@ fn apply_overrides(config: &mut Config, cli: &Cli) {
     }
     if let Some(upstream) = &cli.upstream {
         config.upstream.addr = upstream.clone();
+    }
+    if let Some(cert) = &cli.cert {
+        config.tls.cert_file = cert.to_string_lossy().into_owned();
+    }
+    if let Some(key) = &cli.key {
+        config.tls.key_file = key.to_string_lossy().into_owned();
     }
     if let Some(level) = &cli.log_level {
         config.log.level = level.clone();

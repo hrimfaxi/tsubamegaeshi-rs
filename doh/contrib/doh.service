@@ -7,23 +7,34 @@ Wants=network-online.target
 [Service]
 Type=simple
 
-# 配置里有 Basic 密码 / secret_path，属于凭据。源文件保持 root:root 0600 即可：
-# LoadCredential 会把它复制进本单元的凭据目录，服务只读那份副本，因此
-# DynamicUser 不需要对 /etc/doh/config.toml 有任何权限。
+# 配置与证书都属于凭据（配置里有 Basic 密码 / secret_path，私钥更是）。
+# 源文件保持 root:root 0600 即可：LoadCredential 会把它们复制进本单元的
+# 凭据目录，服务只读那份副本，DynamicUser 不需要对 /etc/doh 有任何权限。
 # %d 展开为凭据目录（/run/credentials/doh.service）。
+#
+# 明文反代部署（[tls] enabled = false）时删掉下面两条证书凭据与 --cert/--key。
 LoadCredential=doh.toml:/etc/doh/config.toml
+LoadCredential=fullchain.pem:/etc/doh/fullchain.pem
+LoadCredential=privkey.pem:/etc/doh/privkey.pem
+
+# 凭据是**启动时**复制的快照，acme.sh 续签后要重启才能生效（SIGHUP 只会
+# 重读这份旧快照）。acme.sh 侧：
+#   acme.sh --install-cert -d example.com --ecc \
+#     --fullchain-file /etc/doh/fullchain.pem \
+#     --key-file /etc/doh/privkey.pem \
+#     --reloadcmd "systemctl restart doh"
+ExecStart=/usr/local/bin/doh --config %d/doh.toml --cert %d/fullchain.pem --key %d/privkey.pem
 
 # 配置由主程序在启动时校验，有误就以非零退出。不加 ExecStartPre=--check：
-# 预检失败同样算服务失败，照样触发 Restart=on-failure，只是把校验做了两遍。
+# 预检失败同样算服务失败，照样触发下面的重试，只是把校验做了两遍。
 #
 # 注意重试不会自己停：RestartSec=2 下，默认限速（StartLimitIntervalSec=10s /
 # StartLimitBurst=5）通常拦不住——实测 26 秒内重启 11 次仍在 auto-restart。
 # 坏配置会一直重启、一直刷日志。要让它停下来，显式收紧这两个 StartLimit* 值。
-ExecStart=/usr/local/bin/doh --config %d/doh.toml
 Restart=on-failure
 RestartSec=2
 
-# 只需要监听本地端口，不写任何文件
+# 只需要监听端口，不写任何文件
 DynamicUser=yes
 NoNewPrivileges=yes
 ProtectSystem=strict

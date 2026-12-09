@@ -20,9 +20,19 @@ tokio = { version = "1", features = [
 ] }
 axum = { version = "0.8", default-features = false, features = [
     "http1",
+    "http2",
     "tokio",
     "query",
     "tracing",
+] }
+axum-server = { version = "0.7", default-features = false, features = [
+    "tls-rustls-no-provider",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
 ] }
 hickory-proto = "0.24"
 serde = { version = "1", features = ["derive"] }
@@ -33,3 +43,13 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 base64 = "0.21"
 ipnet = "2"
+
+[dev-dependencies]
+# 测试里现场生成自签 CA + 叶证书，不往仓库里塞私钥
+rcgen = "0.14"
+# 默认特性会拉 rustls/aws_lc_rs：测试构建会连 AWS-LC 一起编（要 cmake 和 C 工具链）
+tokio-rustls = { version = "0.26", default-features = false, features = [
+    "ring",
+    "logging",
+    "tls12",
+] }

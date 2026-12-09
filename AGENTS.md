@@ -18,7 +18,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check           # 格式检查
 ```
 
-`cargo build` / `cargo test` 不带 `--workspace` 时**只作用于根包**，OpenWrt 脚本与 Makefile 因此不会顺带构建 `doh`。CI 用的是 `--all`（即 `--workspace`），两边都会跑到。
+`cargo build` / `cargo test` 不带 `--workspace` 时**只作用于根包**，OpenWrt 脚本与 Makefile 因此不会顺带构建 `doh`。CI 用的是 `--all`（即 `--workspace`），两边都会跑到——**但 MIPS 目标除外**：`doh` 依赖 rustls/ring，ring 的 perlasm 只有 x86 / x86_64 / arm / aarch64 四个后端，**MIPS 明确不支持**（aws-lc-rs 同样不支持，且目标覆盖更窄），所以那四个矩阵项只构建 / lint 根包（见 `release.yml` 的 `packages` 字段）。OpenWrt 上只部署主程序，不部署 `doh`。
 
 OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开发不需要。
 
@@ -101,10 +101,14 @@ OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开�
 | `dns.rs` | base64url 解码、问题段比对、最小 TTL 提取 |
 | `auth.rs` | Basic 凭据校验（长度安全的比较）与 CIDR 白名单 |
 
-- **运行模式**：当前只做明文回环（TLS 由 Caddy / Nginx 终止）。`tls.enabled = true` 会直接报错退出，不做静默降级；`server.listen` 非回环地址同样在 `validate()` 里被拒——明文模式下 Basic 凭据与 DNS 查询都是裸的，对外监听等于把它们交给整条链路。
+- **两种运行模式**：内置 TLS（`[tls] enabled = true`，rustls + ALPN `h2`/`http/1.1`，可直接绑公网地址），或明文回环 + 反代终止 TLS（`server.listen` 非回环时 `validate()` 直接拒绝——明文模式下 Basic 凭据与 DNS 查询都是裸的）。
+- **证书按 acme.sh 的产物设计**：PEM 证书链 + PEM 私钥，EC（acme.sh `--ecc` 默认）与 RSA 都支持。`--cert` / `--key` 可覆盖配置里的路径，便于 systemd 把 `LoadCredential` 交付的副本传进来。`--check` 会真的建一次 `RustlsConfig`，所以「证书与私钥不配对 / PEM 损坏」在预检阶段就暴露。
+- **crypto provider 用 ring**（`install_crypto_provider()`）：`axum-server` 用的是 `tls-rustls-no-provider`，provider 要自己装。不选 aws-lc-rs 是因为它需要 cmake、支持的交叉目标更少；代价是 ring 没有后量子密钥交换，而且 ring 自己的汇编也要 C 交叉工具链（CI 里 `cross` 提供，MIPS 目标直接不支持），rustls 0.23.48 起把 `ring::default_provider` 标了 deprecated，代码里显式 `#[allow(deprecated)]` 并注明取舍。
+- **SIGHUP 重载证书**：`serve_signals()` 在 SIGINT / SIGTERM 之外还监听 SIGHUP，收到就 `reload_from_pem_file` 重建配置并原子替换（新连接用新证书，已有连接不受影响）；重载失败只记 error、继续用旧证书。明文模式下也吃掉 SIGHUP（否则 `systemctl reload` 的默认动作会直接杀掉进程），只打一条日志说没有证书可重载。
+- **注意 LoadCredential 与重载的关系**：凭据是**启动时**的快照，acme.sh 续签后 SIGHUP 只会重读旧快照，所以示例单元用 `--reloadcmd "systemctl restart doh"`；只有直接读磁盘文件时才用 SIGHUP 做零中断续签。
 - **状态码语义**：`GET`/`POST` 之外的任何方法（含 `HEAD`，axum 的 `get()` 默认会顺带处理 HEAD，因此显式 `.head()` 顶掉）→ 405；路径不匹配 → 404；Content-Type 不符 → 415；报文短于 12 字节或不是单问题查询 → 400；超过 `max_body_bytes` → 413（正文为空，不带 axum 的默认错误文本）；读请求体超时（`server.body_read_timeout_ms`）→ 408；上游超时 → 504；上游不可达 / 应答无效 → 502；在途请求达到 `upstream.max_inflight` → 503（立即拒绝，不排队）。**判定顺序是「鉴权 → 过载保护 → 路由」**：满载的 503 只作用于真正的 DoH 路径，不会把 403 / 401 / 404 顶掉——否则调用方与监控会按文档语义误判。但**过载保护在路由之前**，所以已通过鉴权的 DoH 路径上满载时 **503 优先于 405**（方法判断要靠路由，中间件不重复实现一遍）：实测满载时带正确凭据的 `HEAD` / `PUT /dns-query` 都返回 503 而不是 405。
 - **`server.path` / `secret_path` 只接受字面量字符**（字母、数字、`- _ . ~ /`）。axum 把 `{name}` 当捕获模式、`:name` / `*name` 在注册路由时 panic；而鉴权中间件是拿配置字符串与请求路径做**字面**比较来决定 `require_basic` 的，一旦配置成模式，真实路径与之不等 → Basic 鉴权被整条绕过。别为了「支持参数路径」放宽这个白名单。另外校验报错对 `secret_path` 只报字段名与规则，**不回显原值和其中的字符**——它本身就是凭据，一次笔误不能把它写进 stderr / journal。`Config::load` 的 TOML 解析错误同样不能原样透出：toml 的 `Display` 会带出错行的源码片段，类型错误还会把值放进引号里回显（`password = 123456` 漏写引号就是这条路径）。因此只保留「文件名:行:列」，**连 `message()` 都不输出**——它会在类型错误里按 Debug 形式回显值，含转义引号时按引号配对过滤会漏出尾部（实测 `timeout_ms = "fake\"secret-tail"` 能漏出 `secret-tail`）。位置足以让运维自己看那一行。
-- **`auth.allowed_cidrs` 过滤的是 TCP 对端，不是公网客户端**：本服务只绑回环，对端恒为本地反代，所以客户端网段限制必须在反代里做（不要信任客户端可自设的 `X-Forwarded-For`）。白名单**不必**覆盖监听地址（运行时比的是 TCP 对端，反代完全可能从别的地址连入，例如 listen `127.0.0.2` 而反代从 `127.0.0.1` 连），因此既不做启动期硬校验，也不按监听地址发条件告警——启动时任何「白名单 vs 监听地址」的推断都会误报正常配置、漏报真正的全 403 配置，只保留一条「过滤的是 TCP 对端」的通用告警。
+- **`auth.allowed_cidrs` 过滤的是 TCP 对端地址**，对端是谁取决于链路：直连（或转发保留源地址）时是客户端，**若转发后看到的是代理地址**，那就是那台代理。**不要按 `tls.enabled` 推断拓扑**——doh 自己终止 TLS 不代表对端就是客户端。看到的是代理地址时，客户端网段限制要配在代理侧（不要信任客户端可自设的 `X-Forwarded-For`）。白名单**不必**覆盖监听地址（运行时比的是 TCP 对端，反代完全可能从别的地址连入，例如 listen `127.0.0.2` 而反代从 `127.0.0.1` 连），因此既不做启动期硬校验，也不按监听地址发条件告警——启动时任何「白名单 vs 监听地址」的推断都会误报正常配置、漏报真正的全 403 配置，只保留一条「过滤的是 TCP 对端」的通用告警。
 - **鉴权只作用于主路径**：中间件里 `require_basic = path == server.path`。未知路径必须放行给路由回 404，否则未带凭据的探测会得到 401，等于暴露「这里有鉴权服务」。IP 白名单则对所有路径生效。
 - **`Cache-Control` 取 Answer / Authority / Additional 的最小 TTL，但跳过 OPT 记录**——OPT 的 TTL 字段装的是扩展 RCODE / 版本 / DO 标志，计入最小值会让几乎所有带 EDNS 的应答变成 `max-age=0`。
 - **否定应答按 RFC 2308 §5 用 SOA `MINIMUM` 封顶**：寿命是 `min(SOA TTL, SOA MINIMUM)`，只看记录 TTL 会把否定结果缓存过久（域名恢复后客户端还看旧答案）。判定条件是「Answer 为空 **或** RCODE 为 NXDOMAIN **或** Answer 里没有所问类型的记录」。前两条不够：RFC 2308 §2.1 允许 NXDOMAIN 的 Answer 段带 CNAME；而 NODATA（别名目标缺少所问类型的记录）也是 Answer 非空 + Authority 有 SOA，只看 Answer 是否为空会把这类否定结果按 CNAME 的 TTL 缓存过久。

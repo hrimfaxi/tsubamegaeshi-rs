@@ -91,6 +91,8 @@ jobs:
             components: rust-src, rustfmt, clippy
             extra-args: "-Z build-std=std,panic_abort"
             skip-test: true
+            # doh 依赖 rustls / ring，二者不支持 mips：这些目标只构建根包
+            packages: "--package tsubamegaeshi-rs"
           - os: ubuntu-latest
             target: mipsel-unknown-linux-musl
             release-name: mipsel-linux-musl
@@ -100,6 +102,8 @@ jobs:
             components: rust-src, rustfmt, clippy
             extra-args: "-Z build-std=std,panic_abort"
             skip-test: true
+            # doh 依赖 rustls / ring，二者不支持 mips：这些目标只构建根包
+            packages: "--package tsubamegaeshi-rs"
           - os: ubuntu-latest
             target: mips64-unknown-linux-muslabi64
             release-name: mips64-linux-musl
@@ -109,6 +113,8 @@ jobs:
             components: rust-src, rustfmt, clippy
             extra-args: "-Z build-std=std,panic_abort"
             skip-test: true
+            # doh 依赖 rustls / ring，二者不支持 mips：这些目标只构建根包
+            packages: "--package tsubamegaeshi-rs"
           - os: ubuntu-latest
             target: mips64el-unknown-linux-muslabi64
             release-name: mips64el-linux-musl
@@ -118,6 +124,8 @@ jobs:
             components: rust-src, rustfmt, clippy
             extra-args: "-Z build-std=std,panic_abort"
             skip-test: true
+            # doh 依赖 rustls / ring，二者不支持 mips：这些目标只构建根包
+            packages: "--package tsubamegaeshi-rs"
 
     steps:
       - uses: actions/checkout@v6
@@ -161,7 +169,7 @@ jobs:
         with:
           tool: ${{ matrix.tool }}
           command: clippy
-          args: --all --target ${{ matrix.target }} ${{ matrix.extra-args }} -- -D warnings
+          args: ${{ matrix.packages || '--all' }} --target ${{ matrix.target }} ${{ matrix.extra-args }} -- -D warnings
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
 
@@ -184,7 +192,7 @@ jobs:
         with:
           tool: ${{ matrix.tool }}
           command: build
-          args: --workspace --release --target ${{ matrix.target }} ${{ matrix.extra-args }}
+          args: ${{ matrix.packages || '--workspace' }} --release --target ${{ matrix.target }} ${{ matrix.extra-args }}
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
 

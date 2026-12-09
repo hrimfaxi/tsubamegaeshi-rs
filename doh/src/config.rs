@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const DEFAULT_PATH: &str = "/dns-query";
@@ -135,9 +135,17 @@ impl AuthMode {
 }
 
 /// 校验并归一化后的运行时配置。
+/// 内置 TLS 的证书与私钥路径（PEM，acme.sh 的 fullchain + key 直接用）
+#[derive(Debug, Clone)]
+pub struct TlsFiles {
+    pub cert_file: PathBuf,
+    pub key_file: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub listen: SocketAddr,
+    pub tls: Option<TlsFiles>,
     pub path: String,
     pub secret_path: Option<String>,
     pub max_body_bytes: usize,
@@ -205,24 +213,40 @@ impl Config {
     }
 
     pub fn validate(self) -> Result<Settings> {
-        if self.tls.enabled {
-            bail!(
-                "tls.enabled = true 尚未实现：当前版本只支持明文回环模式，\
-                 请由 Caddy / Nginx 终止 TLS 后转发到 server.listen"
-            );
-        }
+        // 只校验文件存在与类型；PEM 能否解析、证书与私钥是否配对留给
+        // build_tls_config（--check 与启动都会走一遍）
+        let tls = if self.tls.enabled {
+            if self.tls.cert_file.trim().is_empty() || self.tls.key_file.trim().is_empty() {
+                bail!("tls.enabled = true 时 tls.cert_file 与 tls.key_file 不能为空");
+            }
+            let cert_file = PathBuf::from(self.tls.cert_file.trim());
+            let key_file = PathBuf::from(self.tls.key_file.trim());
+            for (field, path) in [("tls.cert_file", &cert_file), ("tls.key_file", &key_file)] {
+                let metadata = std::fs::metadata(path)
+                    .with_context(|| format!("{field} 无法读取: {}", path.display()))?;
+                if !metadata.is_file() {
+                    bail!("{field} 不是普通文件: {}", path.display());
+                }
+            }
+            Some(TlsFiles {
+                cert_file,
+                key_file,
+            })
+        } else {
+            None
+        };
 
         let listen: SocketAddr = self
             .server
             .listen
             .parse()
             .with_context(|| format!("server.listen 非法: {:?}", self.server.listen))?;
-        // 明文模式下 Basic 凭据与 DNS 查询都是明文，对外监听等于把它们交给整条链路。
-        // 内置 TLS 未实现，所以这里只允许回环，对外一律由反代终止 TLS 后转发。
-        if !listen.ip().is_loopback() {
+        // 明文模式下 Basic 凭据与 DNS 查询都是明文，对外监听等于把它们交给整条链路，
+        // 所以只允许回环；启用内置 TLS 后才允许绑公网地址。
+        if tls.is_none() && !listen.ip().is_loopback() {
             bail!(
-                "server.listen 必须是回环地址（当前 {listen}）：明文模式不对外监听，\
-                 对外请由 Caddy / Nginx 终止 TLS 后转发到 127.0.0.1"
+                "server.listen 必须是回环地址（当前 {listen}）：明文模式不对外监听。\
+                 要么由 Caddy / Nginx 终止 TLS 后转发到 127.0.0.1，要么启用 [tls]"
             );
         }
 
@@ -301,6 +325,7 @@ impl Config {
 
         Ok(Settings {
             listen,
+            tls,
             path,
             secret_path,
             max_body_bytes: self.server.max_body_bytes,
@@ -456,9 +481,43 @@ level = "DEBUG"
     }
 
     #[test]
-    fn tls_mode_is_rejected_explicitly() {
+    fn tls_mode_requires_cert_and_key() {
         let err = parse("[tls]\nenabled = true\n").unwrap_err().to_string();
-        assert!(err.contains("tls.enabled"), "{err}");
+        assert!(err.contains("不能为空"), "{err}");
+
+        let err = parse(
+            "[tls]\nenabled = true\ncert_file = \"/nonexistent/fullchain.pem\"\nkey_file = \"/nonexistent/privkey.pem\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("无法读取"), "{err}");
+    }
+
+    #[test]
+    fn tls_mode_allows_non_loopback_listen() {
+        let cert = write_temp_config("tls-cert", "dummy");
+        let key = write_temp_config("tls-key", "dummy");
+        let text = format!(
+            "[server]\nlisten = \"0.0.0.0:8443\"\n[tls]\nenabled = true\n\
+             cert_file = {:?}\nkey_file = {:?}\n",
+            cert.display().to_string(),
+            key.display().to_string()
+        );
+        let settings = parse(&text).expect("启用 TLS 后允许对外监听");
+        assert_eq!(settings.listen, "0.0.0.0:8443".parse().unwrap());
+        assert_eq!(settings.tls.as_ref().unwrap().cert_file, cert);
+
+        std::fs::remove_file(&cert).ok();
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[test]
+    fn plaintext_mode_still_requires_loopback() {
+        let err = parse("[server]\nlisten = \"0.0.0.0:8053\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("必须是回环地址"), "{err}");
+        assert!(err.contains("[tls]"), "错误信息应指出可以启用 TLS: {err}");
     }
 
     #[test]

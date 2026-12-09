@@ -2,6 +2,7 @@ use crate::auth::{self, Denial};
 use crate::config::Settings;
 use crate::dns;
 use crate::forward::{Upstream, UpstreamError};
+use anyhow::Context;
 use axum::Router;
 use axum::extract::{ConnectInfo, Query, Request, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
@@ -30,10 +31,21 @@ pub struct App {
 
 /// 绑定监听端口并启动服务，直到收到 SIGINT / SIGTERM。
 pub async fn serve(settings: Settings) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(settings.listen).await?;
+    log_startup(&settings);
+    let app = router(settings.clone());
+
+    match settings.tls.clone() {
+        Some(tls) => serve_tls(settings, tls, app).await,
+        None => serve_plaintext(settings, app).await,
+    }
+}
+
+fn log_startup(settings: &Settings) {
     // secret_path 本身就是凭据（知道路径即可免 Basic），日志只记是否启用
     tracing::info!(
         listen = %settings.listen,
+        tls = settings.tls.is_some(),
+        cert = settings.tls.as_ref().map(|tls| tls.cert_file.display().to_string()).unwrap_or_else(|| "-".to_string()),
         path = %settings.path,
         secret_path_enabled = settings.secret_path.is_some(),
         upstream = %settings.upstream.addr,
@@ -43,22 +55,125 @@ pub async fn serve(settings: Settings) -> anyhow::Result<()> {
         "doh 已启动"
     );
 
+    // 只说明 allowed_cidrs 检查的是哪一层，不按 TLS 开关推断拓扑：
+    // 前面可能有四层负载均衡器转发 TCP，此时对端仍是那台代理
     if settings.auth.ip_filter_enabled() {
-        tracing::warn!(
-            "auth.allowed_cidrs 过滤的是 TCP 对端（本地反代），不是真实客户端；\
-             客户端网段限制请在 Caddy / Nginx 里做，且不要信任客户端可自设的 X-Forwarded-For"
+        tracing::info!(
+            "auth.allowed_cidrs 只检查 TCP 对端地址；若前面有代理转发、对端是代理，\
+             客户端网段限制请配在代理侧，且不要信任客户端可自设的 X-Forwarded-For"
         );
     }
+}
 
+async fn serve_plaintext(settings: Settings, app: Router) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(settings.listen).await?;
     axum::serve(
         listener,
-        router(settings).into_make_service_with_connect_info::<SocketAddr>(),
+        app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
     tracing::info!("doh 已退出");
     Ok(())
+}
+
+/// 内置 TLS：acme.sh 产出的 fullchain + key 直接可用（PEM，EC 或 RSA 均可）。
+async fn serve_tls(
+    settings: Settings,
+    tls: crate::config::TlsFiles,
+    app: Router,
+) -> anyhow::Result<()> {
+    let config = build_tls_config(&tls).await?;
+    // 先绑再建服务：端口占用能在启动阶段直接报出来
+    let listener = std::net::TcpListener::bind(settings.listen)?;
+    listener.set_nonblocking(true)?;
+
+    let handle = axum_server::Handle::new();
+    tokio::spawn(serve_signals(handle.clone(), config.clone(), tls));
+
+    axum_server::from_tcp_rustls(listener, config)
+        .handle(handle)
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .await?;
+
+    tracing::info!("doh 已退出");
+    Ok(())
+}
+
+/// `axum-server` 用的是 `tls-rustls-no-provider`，crypto provider 要自己装。
+///
+/// 选 ring 而不是 aws-lc-rs：后者需要 cmake + C 工具链，且支持的交叉目标更少
+/// （CI 要编 armv7 / i686）。代价是 ring 没有后量子密钥交换，rustls 0.23.48
+/// 起把它的 `default_provider` 标了 deprecated——这里明确接受这个取舍。
+#[allow(deprecated)]
+pub(crate) fn install_crypto_provider() {
+    // 重复安装会返回 Err，忽略即可
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// 建 TLS 配置。`--check` 也走这里，好让「证书与私钥不配对」在预检阶段暴露。
+pub(crate) async fn build_tls_config(
+    tls: &crate::config::TlsFiles,
+) -> anyhow::Result<axum_server::tls_rustls::RustlsConfig> {
+    install_crypto_provider();
+    axum_server::tls_rustls::RustlsConfig::from_pem_file(&tls.cert_file, &tls.key_file)
+        .await
+        .with_context(|| {
+            format!(
+                "加载 TLS 证书失败（cert {}, key {}）",
+                tls.cert_file.display(),
+                tls.key_file.display()
+            )
+        })
+}
+
+/// SIGINT / SIGTERM 优雅退出；SIGHUP 重载证书（acme.sh 续签后 `systemctl reload`）。
+async fn serve_signals(
+    handle: axum_server::Handle,
+    config: axum_server::tls_rustls::RustlsConfig,
+    tls: crate::config::TlsFiles,
+) {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut interrupt = signal(SignalKind::interrupt()).ok();
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    let mut hangup = signal(SignalKind::hangup()).ok();
+
+    loop {
+        tokio::select! {
+            _ = next_signal(&mut interrupt) => {
+                tracing::info!("收到 SIGINT");
+                break;
+            }
+            _ = next_signal(&mut terminate) => {
+                tracing::info!("收到 SIGTERM");
+                break;
+            }
+            _ = next_signal(&mut hangup) => {
+                match config.reload_from_pem_file(&tls.cert_file, &tls.key_file).await {
+                    Ok(()) => tracing::info!(
+                        cert = %tls.cert_file.display(),
+                        "TLS 证书已重载，新连接使用新证书"
+                    ),
+                    Err(error) => tracing::error!(
+                        "TLS 证书重载失败，继续使用旧证书: {error}"
+                    ),
+                }
+            }
+        }
+    }
+
+    tracing::info!("开始优雅退出，等待在途请求完成");
+    handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+}
+
+/// 信号流不可用时永久挂起，不影响其它分支
+async fn next_signal(stream: &mut Option<tokio::signal::unix::Signal>) -> bool {
+    match stream {
+        Some(stream) => stream.recv().await.is_some(),
+        None => std::future::pending().await,
+    }
 }
 
 pub fn router(settings: Settings) -> Router {
@@ -299,9 +414,25 @@ async fn shutdown_signal() {
             Err(e) => tracing::warn!("无法监听 SIGTERM: {e}"),
         }
     };
+    // 明文模式没有证书可重载，但要吃掉 SIGHUP：默认动作是终止进程，
+    // 否则 `systemctl reload` 会把服务直接杀掉
+    let hangup = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(mut signal) => loop {
+                signal.recv().await;
+                tracing::info!("收到 SIGHUP：明文模式没有证书可重载，忽略");
+            },
+            Err(e) => {
+                tracing::warn!("无法监听 SIGHUP: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+
     tokio::select! {
         _ = interrupt => tracing::info!("收到 SIGINT"),
         _ = terminate => tracing::info!("收到 SIGTERM"),
+        _ = hangup => {}
     }
     tracing::info!("开始优雅退出，等待在途请求完成");
 }
@@ -434,6 +565,7 @@ mod tests {
             secret_path: None,
             max_body_bytes: 4096,
             body_read_timeout: Duration::from_millis(5000),
+            tls: None,
             upstream: UpstreamSettings {
                 addr: upstream,
                 timeout: Duration::from_millis(1000),
@@ -535,6 +667,248 @@ mod tests {
 
     fn encoded_query(name: &str) -> String {
         URL_SAFE_NO_PAD.encode(query_packet(name, 0x1000))
+    }
+
+    // ---------- 内置 TLS ----------
+
+    /// 独占创建临时文件（测试里的证书 / 私钥用）
+    fn write_temp_file(tag: &str, extension: &str, content: &str) -> std::path::PathBuf {
+        use std::io::Write;
+
+        let path =
+            std::env::temp_dir().join(format!("doh-{tag}-{}.{extension}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("临时文件已存在，换一个 tag");
+        file.write_all(content.as_bytes()).unwrap();
+        path
+    }
+
+    /// 现场生成一套测试 PKI：自签 CA + 由它签的叶证书（返回叶证书、私钥、CA 的 DER）
+    fn test_pki(common_name: &str) -> (String, String, rustls::pki_types::CertificateDer<'static>) {
+        use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::new(vec!["doh-test-ca".to_string()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_params = CertificateParams::new(vec![common_name.to_string()]).unwrap();
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &Issuer::from_params(&ca_params, &ca_key))
+            .unwrap();
+
+        (
+            leaf_cert.pem(),
+            leaf_key.serialize_pem(),
+            ca_cert.der().clone(),
+        )
+    }
+
+    fn client_config(trusted: rustls::pki_types::CertificateDer<'static>) -> rustls::ClientConfig {
+        install_crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(trusted).unwrap();
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth()
+    }
+
+    /// 起一个 TLS 实例，返回地址与配置（配置用来模拟 SIGHUP 重载）
+    async fn start_tls(
+        settings: Settings,
+        cert: &std::path::Path,
+        key: &std::path::Path,
+    ) -> (SocketAddr, axum_server::tls_rustls::RustlsConfig) {
+        let files = crate::config::TlsFiles {
+            cert_file: cert.to_path_buf(),
+            key_file: key.to_path_buf(),
+        };
+        let config = build_tls_config(&files).await.unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let app = router(settings);
+        let serving = config.clone();
+        tokio::spawn(async move {
+            axum_server::from_tcp_rustls(listener, serving)
+                .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+
+        (addr, config)
+    }
+
+    /// 发一个 HTTPS 请求；ALPN 可指定，返回 (状态码, 头, 正文, 协商到的 ALPN)
+    async fn tls_request(
+        addr: SocketAddr,
+        client: rustls::ClientConfig,
+        alpn: Vec<Vec<u8>>,
+        path: &str,
+    ) -> Result<(u16, Vec<(String, String)>, Vec<u8>, Option<Vec<u8>>), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsConnector;
+
+        let mut client = client;
+        client.alpn_protocols = alpn;
+        let connector = TlsConnector::from(Arc::new(client));
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let server_name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let mut tls = connector
+            .connect(server_name, stream)
+            .await
+            .map_err(|e| e.to_string())?;
+        let negotiated = tls
+            .get_ref()
+            .1
+            .alpn_protocol()
+            .map(|protocol| protocol.to_vec());
+
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        tls.write_all(request.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        tls.read_to_end(&mut raw).await.map_err(|e| e.to_string())?;
+
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .ok_or("响应缺少头部结束标记")?;
+        let head = String::from_utf8_lossy(&raw[..split]).to_string();
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .ok_or("状态行非法")?;
+        let headers = lines
+            .filter_map(|line| {
+                line.split_once(':')
+                    .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+            })
+            .collect();
+        Ok((status, headers, raw[split + 4..].to_vec(), negotiated))
+    }
+
+    #[tokio::test]
+    async fn tls_mode_serves_doh_over_https() {
+        let (cert_pem, key_pem, ca) = test_pki("localhost");
+        let cert = write_temp_file("tls-cert", "pem", &cert_pem);
+        let key = write_temp_file("tls-key", "pem", &key_pem);
+        let (addr, _config) = start_tls(settings(mock_upstream(Some(60)).await), &cert, &key).await;
+
+        let path = format!("/dns-query?dns={}", encoded_query("example.com"));
+        let (status, headers, body, alpn) =
+            tls_request(addr, client_config(ca), vec![b"http/1.1".to_vec()], &path)
+                .await
+                .expect("TLS 握手与请求都应成功");
+
+        assert_eq!(status, 200);
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(key, _)| key == "content-type")
+                .map(|(_, value)| value.as_str()),
+            Some("application/dns-message")
+        );
+        assert_eq!(dns::transaction_id(&body), Some(0x1000));
+        assert_eq!(alpn.as_deref(), Some(b"http/1.1".as_slice()));
+
+        std::fs::remove_file(&cert).ok();
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[tokio::test]
+    async fn tls_offers_http2_via_alpn() {
+        let (cert_pem, key_pem, ca) = test_pki("localhost");
+        let cert = write_temp_file("tls-alpn-cert", "pem", &cert_pem);
+        let key = write_temp_file("tls-alpn-key", "pem", &key_pem);
+        let (addr, _config) = start_tls(settings(mock_upstream(Some(60)).await), &cert, &key).await;
+
+        let (_, _, _, alpn) = tls_request(
+            addr,
+            client_config(ca),
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            "/dns-query",
+        )
+        .await
+        .expect("握手应成功");
+
+        assert_eq!(alpn.as_deref(), Some(b"h2".as_slice()), "应协商到 HTTP/2");
+
+        std::fs::remove_file(&cert).ok();
+        std::fs::remove_file(&key).ok();
+    }
+
+    #[tokio::test]
+    async fn reload_swaps_the_served_certificate() {
+        // 两套互不相干的 PKI，用来判断服务端到底用的是哪张证书
+        let (cert_a, key_a, ca_a) = test_pki("localhost");
+        let (cert_b, key_b, ca_b) = test_pki("localhost");
+        let cert = write_temp_file("tls-reload-cert", "pem", &cert_a);
+        let key = write_temp_file("tls-reload-key", "pem", &key_a);
+        let (addr, config) = start_tls(settings(mock_upstream(Some(60)).await), &cert, &key).await;
+        let path = format!("/dns-query?dns={}", encoded_query("example.com"));
+
+        assert!(
+            tls_request(
+                addr,
+                client_config(ca_a.clone()),
+                vec![b"http/1.1".to_vec()],
+                &path
+            )
+            .await
+            .is_ok(),
+            "换证书前，信任 CA A 的客户端应能连上"
+        );
+
+        // 续签过程中会先写证书、后写私钥。中间这一刻重载必须失败，
+        // 且服务要继续用旧证书，不能把自己搞挂
+        std::fs::write(&cert, &cert_b).unwrap();
+        assert!(
+            config.reload_from_pem_file(&cert, &key).await.is_err(),
+            "证书与私钥不配对时重载应失败"
+        );
+        let (status, _, body, _) = tls_request(
+            addr,
+            client_config(ca_a.clone()),
+            vec![b"http/1.1".to_vec()],
+            &path,
+        )
+        .await
+        .expect("重载失败后仍应能用旧证书完成 TLS + DoH");
+        assert_eq!(status, 200, "重载失败后 DoH 仍应正常服务");
+        assert_eq!(dns::transaction_id(&body), Some(0x1000));
+
+        // 私钥也换掉之后，重载成功
+        std::fs::write(&key, &key_b).unwrap();
+        config.reload_from_pem_file(&cert, &key).await.unwrap();
+
+        assert!(
+            tls_request(addr, client_config(ca_a), vec![b"http/1.1".to_vec()], &path)
+                .await
+                .is_err(),
+            "换证书后，只信任 CA A 的客户端应握手失败"
+        );
+        assert!(
+            tls_request(addr, client_config(ca_b), vec![b"http/1.1".to_vec()], &path)
+                .await
+                .is_ok(),
+            "换证书后，信任 CA B 的客户端应能连上"
+        );
+
+        std::fs::remove_file(&cert).ok();
+        std::fs::remove_file(&key).ok();
     }
 
     #[tokio::test]
