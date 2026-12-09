@@ -1,0 +1,968 @@
+use crate::auth::{self, Denial};
+use crate::config::Settings;
+use crate::dns;
+use crate::forward::{Upstream, UpstreamError};
+use axum::Router;
+use axum::extract::{ConnectInfo, Query, Request, State};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+const DNS_MESSAGE: &str = "application/dns-message";
+
+pub struct App {
+    settings: Settings,
+    upstream: Upstream,
+    /// 同时在途的请求上限（= `upstream.max_inflight`）。
+    ///
+    /// 许可按**请求**持有而不是按上游查询：POST 先读请求体再转发，只限制上游
+    /// 那一段的话，慢速上传既不占名额也不返回 503，能把连接和内存占满。
+    requests: Arc<Semaphore>,
+}
+
+/// 绑定监听端口并启动服务，直到收到 SIGINT / SIGTERM。
+pub async fn serve(settings: Settings) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(settings.listen).await?;
+    // secret_path 本身就是凭据（知道路径即可免 Basic），日志只记是否启用
+    tracing::info!(
+        listen = %settings.listen,
+        path = %settings.path,
+        secret_path_enabled = settings.secret_path.is_some(),
+        upstream = %settings.upstream.addr,
+        timeout_ms = settings.upstream.timeout.as_millis() as u64,
+        tcp_fallback = settings.upstream.tcp_fallback,
+        auth = ?settings.auth.mode,
+        "doh 已启动"
+    );
+
+    if settings.auth.ip_filter_enabled() {
+        tracing::warn!(
+            "auth.allowed_cidrs 过滤的是 TCP 对端（本地反代），不是真实客户端；\
+             客户端网段限制请在 Caddy / Nginx 里做，且不要信任客户端可自设的 X-Forwarded-For"
+        );
+    }
+
+    axum::serve(
+        listener,
+        router(settings).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
+
+    tracing::info!("doh 已退出");
+    Ok(())
+}
+
+pub fn router(settings: Settings) -> Router {
+    let state = Arc::new(App {
+        upstream: Upstream::new(settings.upstream.clone()),
+        requests: Arc::new(Semaphore::new(settings.upstream.max_inflight)),
+        settings: settings.clone(),
+    });
+
+    let mut router = Router::new().route(&settings.path, dns_route());
+    if let Some(secret_path) = &settings.secret_path {
+        router = router.route(secret_path, dns_route());
+    }
+
+    router
+        .layer(middleware::from_fn_with_state(state.clone(), authorize))
+        .with_state(state)
+}
+
+/// HEAD 显式拒绝：`get()` 默认会顺带处理 HEAD，与「非 GET/POST 一律 405」冲突。
+fn dns_route() -> axum::routing::MethodRouter<Arc<App>> {
+    get(handle_get).post(handle_post).head(method_not_allowed)
+}
+
+async fn method_not_allowed() -> StatusCode {
+    StatusCode::METHOD_NOT_ALLOWED
+}
+
+async fn authorize(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let started = Instant::now();
+    let path = request.uri().path();
+    let is_doh_path =
+        path == app.settings.path || app.settings.secret_path.as_deref() == Some(path);
+
+    // 鉴权先判：满载时的 503 不该把 403 / 401 / 404 顶掉，否则调用方与监控
+    // 会按文档的状态码语义误判。鉴权只看请求头，代价很低。
+    // 只有主路径要求凭据：秘密路径免凭据，未知路径直接交给路由返回 404。
+    let require_basic = path == app.settings.path;
+    let denial = auth::authorize(
+        &app.settings.auth,
+        peer.ip(),
+        request.headers(),
+        require_basic,
+    )
+    .err();
+
+    let response = match denial {
+        Some(Denial::IpNotAllowed) => {
+            tracing::debug!(client = %peer.ip(), "来源 IP 不在白名单");
+            StatusCode::FORBIDDEN.into_response()
+        }
+        Some(Denial::Unauthorized) => {
+            tracing::debug!(client = %peer.ip(), "Basic 鉴权失败");
+            let mut response = StatusCode::UNAUTHORIZED.into_response();
+            if app.settings.auth.www_authenticate {
+                response.headers_mut().insert(
+                    WWW_AUTHENTICATE,
+                    HeaderValue::from_static("Basic realm=\"doh\""),
+                );
+            }
+            response
+        }
+        None => {
+            // 名额按请求持有，覆盖读请求体阶段；只对真正的 DoH 路径占名额，
+            // 未知路径留给路由返回 404。满载直接拒绝，不排队。
+            let _permit = if is_doh_path {
+                match app.requests.clone().try_acquire_owned() {
+                    Ok(permit) => Some(permit),
+                    Err(_) => {
+                        tracing::warn!(client = %peer.ip(), "在途请求已达 max_inflight，直接拒绝");
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                }
+            } else {
+                None
+            };
+            next.run(request).await
+        }
+    };
+
+    // 访问日志放在中间件里，404 / 405 / 413 这类不进 handler 的请求也能记到。
+    // 只记状态码与耗时，不记域名。
+    tracing::info!(
+        client = %peer.ip(),
+        status = response.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "请求"
+    );
+    response
+}
+
+#[derive(Deserialize)]
+struct DnsParams {
+    dns: Option<String>,
+}
+
+async fn handle_get(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(params): Query<DnsParams>,
+) -> Response {
+    let Some(raw) = params.dns else {
+        return failure(peer, StatusCode::BAD_REQUEST, "缺少 dns 查询参数");
+    };
+    match dns::decode_dns_param(&raw) {
+        Ok(payload) => respond(app, peer, payload).await,
+        Err(reason) => failure(peer, StatusCode::BAD_REQUEST, &reason),
+    }
+}
+
+async fn handle_post(
+    State(app): State<Arc<App>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    let is_dns_message = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case(DNS_MESSAGE));
+    if !is_dns_message {
+        return failure(
+            peer,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type 必须是 application/dns-message",
+        );
+    }
+    // 自己读 body 而不用 Bytes 提取器：越界时返回不带正文的 413，
+    // 而不是 axum 默认那句会暴露实现细节的错误文本。
+    // 读体也必须有截止时间：慢速上传否则会一直占着名额与内存。
+    let limit = app.settings.max_body_bytes;
+    match tokio::time::timeout(
+        app.settings.body_read_timeout,
+        axum::body::to_bytes(body, limit),
+    )
+    .await
+    {
+        Ok(Ok(body)) => respond(app, peer, body.to_vec()).await,
+        Ok(Err(_)) => failure(
+            peer,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "DNS 报文超过 server.max_body_bytes",
+        ),
+        Err(_) => failure(
+            peer,
+            StatusCode::REQUEST_TIMEOUT,
+            "读取请求体超时（server.body_read_timeout_ms）",
+        ),
+    }
+}
+
+async fn respond(app: Arc<App>, peer: SocketAddr, request: Vec<u8>) -> Response {
+    if request.len() > app.settings.max_body_bytes {
+        return failure(
+            peer,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "DNS 报文超过 server.max_body_bytes",
+        );
+    }
+    if request.len() < dns::HEADER_LEN {
+        return failure(peer, StatusCode::BAD_REQUEST, "DNS 报文短于 12 字节头部");
+    }
+    // 畸形请求不要发往上游：既占上游槽位，也让「应答关联」无从谈起
+    if let Err(reason) = dns::validate_query(&request) {
+        return failure(peer, StatusCode::BAD_REQUEST, &reason);
+    }
+
+    match app.upstream.query(&request).await {
+        Ok(response) => {
+            let Some(info) = dns::inspect(&response) else {
+                return failure(peer, StatusCode::BAD_GATEWAY, "上游应答无法解析");
+            };
+            let max_age = info.min_ttl.unwrap_or(0);
+
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                tracing::debug!(
+                    qname = info.qname.as_deref().unwrap_or("-"),
+                    rcode = info.rcode.unwrap_or("-"),
+                    max_age,
+                    bytes = response.len(),
+                    "dns 查询详情"
+                );
+            }
+
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static(DNS_MESSAGE));
+            // private：DNS 应答是给单个客户端的，不能被共享缓存（反代 / CDN）复用。
+            // 不用 no-store 是因为那会连客户端自己的缓存一起禁掉，每个查询都要打回网关。
+            // 例外是最终仍带 TC 的应答：客户端拿到的是不完整结果（DoH 客户端也没法改走
+            // TCP 重查），缓存它只会让不完整结果留得更久，所以这类一律 no-store。
+            headers.insert(
+                CACHE_CONTROL,
+                if dns::is_truncated(&response) {
+                    HeaderValue::from_static("private, no-store")
+                } else {
+                    HeaderValue::from_str(&format!("private, max-age={max_age}"))
+                        .unwrap_or_else(|_| HeaderValue::from_static("private, max-age=0"))
+                },
+            );
+            (headers, response).into_response()
+        }
+        Err(error) => {
+            let status = match error {
+                UpstreamError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            failure(peer, status, &error.to_string())
+        }
+    }
+}
+
+/// 失败出口：状态码由中间件的访问日志统一记录，这里只补一条原因，不回显任何服务信息。
+fn failure(peer: SocketAddr, status: StatusCode, reason: &str) -> Response {
+    tracing::warn!(
+        client = %peer.ip(),
+        status = status.as_u16(),
+        reason,
+        "请求失败"
+    );
+    status.into_response()
+}
+
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(e) => tracing::warn!("无法监听 SIGTERM: {e}"),
+        }
+    };
+    tokio::select! {
+        _ = interrupt => tracing::info!("收到 SIGINT"),
+        _ = terminate => tracing::info!("收到 SIGTERM"),
+    }
+    tracing::info!("开始优雅退出，等待在途请求完成");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AuthMode, UpstreamSettings};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UdpSocket;
+
+    fn query_packet(name: &str, id: u16) -> Vec<u8> {
+        let mut message = Message::new();
+        message
+            .set_id(id)
+            .set_message_type(MessageType::Query)
+            .add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+        message.to_vec().unwrap()
+    }
+
+    fn answer_packet(request: &[u8], ttl: Option<u32>) -> Vec<u8> {
+        let mut message = Message::from_vec(request).unwrap();
+        message
+            .set_message_type(MessageType::Response)
+            .set_response_code(ResponseCode::NoError);
+        if let Some(ttl) = ttl {
+            let name = message.query().unwrap().name().clone();
+            message.add_answer(Record::from_rdata(
+                name,
+                ttl,
+                RData::A("1.2.3.4".parse().unwrap()),
+            ));
+        }
+        message.to_vec().unwrap()
+    }
+
+    async fn mock_upstream_with<F>(build: F) -> SocketAddr
+    where
+        F: Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+    {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                let response = build(&buf[..n]);
+                let _ = socket.send_to(&response, peer).await;
+            }
+        });
+        addr
+    }
+
+    /// 带计数的 mock 上游，用来断言畸形请求没有被转发出去
+    async fn counting_upstream(
+        ttl: Option<u32>,
+    ) -> (SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = Arc::clone(&counter);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let response = answer_packet(&buf[..n], ttl);
+                let _ = socket.send_to(&response, peer).await;
+            }
+        });
+        (addr, counter)
+    }
+
+    /// mock 上游：按 `ttl` 回一条 A 记录；`ttl = None` 回空应答。
+    async fn mock_upstream(ttl: Option<u32>) -> SocketAddr {
+        mock_upstream_with(move |request| answer_packet(request, ttl)).await
+    }
+
+    /// 带 TC 标志、但仍有记录的应答（TTL 300）
+    fn truncated_answer_packet(request: &[u8]) -> Vec<u8> {
+        let mut packet = answer_packet(request, Some(300));
+        packet[2] |= 0x02; // TC
+        packet
+    }
+
+    /// NXDOMAIN + Authority 里的 SOA（TTL 300、MINIMUM 60）
+    fn negative_packet(request: &[u8]) -> Vec<u8> {
+        use hickory_proto::rr::rdata::SOA;
+
+        let mut message = Message::from_vec(request).unwrap();
+        message
+            .set_message_type(MessageType::Response)
+            .set_response_code(ResponseCode::NXDomain);
+        let name = message.query().unwrap().name().clone();
+        message.add_name_server(Record::from_rdata(
+            name,
+            300,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns.example.com").unwrap(),
+                Name::from_ascii("admin.example.com").unwrap(),
+                1,
+                7200,
+                3600,
+                86400,
+                60,
+            )),
+        ));
+        message.to_vec().unwrap()
+    }
+
+    async fn silent_upstream() -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while socket.recv_from(&mut buf).await.is_ok() {}
+        });
+        addr
+    }
+
+    fn settings(upstream: SocketAddr) -> Settings {
+        Settings {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            path: "/dns-query".to_string(),
+            secret_path: None,
+            max_body_bytes: 4096,
+            body_read_timeout: Duration::from_millis(5000),
+            upstream: UpstreamSettings {
+                addr: upstream,
+                timeout: Duration::from_millis(1000),
+                tcp_fallback: true,
+                max_inflight: 4,
+            },
+            auth: crate::config::AuthSettings {
+                mode: AuthMode::None,
+                username: String::new(),
+                password: String::new(),
+                allowed_cidrs: Vec::new(),
+                www_authenticate: false,
+            },
+            log_level: "error".to_string(),
+        }
+    }
+
+    async fn start(settings: Settings) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = router(settings);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        addr
+    }
+
+    #[derive(Debug)]
+    struct HttpResponse {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl HttpResponse {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    async fn send(addr: SocketAddr, raw: Vec<u8>) -> HttpResponse {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&raw).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("响应缺少头部结束标记");
+        let head = String::from_utf8_lossy(&response[..split]).to_string();
+        let body = response[split + 4..].to_vec();
+
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let headers = lines
+            .filter_map(|line| {
+                line.split_once(':')
+                    .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_string()))
+            })
+            .collect();
+
+        HttpResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn get(addr: SocketAddr, path: &str) -> HttpResponse {
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: doh\r\nConnection: close\r\n\r\n");
+        send(addr, raw.into_bytes()).await
+    }
+
+    async fn post(addr: SocketAddr, path: &str, content_type: &str, body: &[u8]) -> HttpResponse {
+        let mut raw = format!(
+            "POST {path} HTTP/1.1\r\nHost: doh\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(body);
+        send(addr, raw).await
+    }
+
+    fn encoded_query(name: &str) -> String {
+        URL_SAFE_NO_PAD.encode(query_packet(name, 0x1000))
+    }
+
+    #[tokio::test]
+    async fn get_returns_dns_message_with_min_ttl_cache_control() {
+        let addr = start(settings(mock_upstream(Some(60)).await)).await;
+        let response = get(
+            addr,
+            &format!("/dns-query?dns={}", encoded_query("example.com")),
+        )
+        .await;
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.header("content-type"),
+            Some("application/dns-message")
+        );
+        assert_eq!(
+            response.header("cache-control"),
+            Some("private, max-age=60")
+        );
+        assert_eq!(dns::transaction_id(&response.body), Some(0x1000));
+    }
+
+    #[tokio::test]
+    async fn post_returns_dns_message() {
+        let addr = start(settings(mock_upstream(Some(300)).await)).await;
+        let response = post(
+            addr,
+            "/dns-query",
+            "application/dns-message",
+            &query_packet("example.com", 0x2000),
+        )
+        .await;
+
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            response.header("cache-control"),
+            Some("private, max-age=300")
+        );
+        assert_eq!(dns::transaction_id(&response.body), Some(0x2000));
+    }
+
+    #[tokio::test]
+    async fn content_type_with_charset_is_accepted() {
+        let addr = start(settings(mock_upstream(Some(60)).await)).await;
+        let response = post(
+            addr,
+            "/dns-query",
+            "Application/DNS-Message; charset=binary",
+            &query_packet("example.com", 1),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+    }
+
+    #[tokio::test]
+    async fn wrong_content_type_is_415() {
+        let addr = start(settings(mock_upstream(Some(60)).await)).await;
+        let response = post(
+            addr,
+            "/dns-query",
+            "application/octet-stream",
+            &query_packet("example.com", 1),
+        )
+        .await;
+        assert_eq!(response.status, 415);
+        assert!(response.body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_answer_yields_zero_max_age() {
+        let addr = start(settings(mock_upstream(None).await)).await;
+        let response = get(
+            addr,
+            &format!("/dns-query?dns={}", encoded_query("example.com")),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("cache-control"), Some("private, max-age=0"));
+    }
+
+    #[tokio::test]
+    async fn truncated_answer_is_not_cacheable() {
+        // 关掉 TCP 回退时截断应答会原样返回：private 只挡共享缓存，
+        // 客户端自己仍会缓存这份不完整结果，所以必须 no-store
+        let mut config = settings(mock_upstream_with(truncated_answer_packet).await);
+        config.upstream.tcp_fallback = false;
+        let addr = start(config).await;
+
+        let response = get(
+            addr,
+            &format!("/dns-query?dns={}", encoded_query("example.com")),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        assert!(dns::is_truncated(&response.body), "测试前提：应答带 TC");
+        assert_eq!(
+            response.header("cache-control"),
+            Some("private, no-store"),
+            "截断应答不能被缓存"
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_answer_caps_cache_by_soa_minimum() {
+        let addr = start(settings(mock_upstream_with(negative_packet).await)).await;
+        let response = get(
+            addr,
+            &format!("/dns-query?dns={}", encoded_query("example.com")),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+        // SOA 记录 TTL 是 300，但否定应答寿命按 MINIMUM=60 封顶
+        assert_eq!(
+            response.header("cache-control"),
+            Some("private, max-age=60")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_get_parameters_are_400() {
+        let addr = start(settings(mock_upstream(Some(60)).await)).await;
+
+        for path in [
+            "/dns-query".to_string(),
+            "/dns-query?dns=".to_string(),
+            "/dns-query?dns=AAAA+AAA".to_string(),
+            // 带 = 填充的 base64
+            format!(
+                "/dns-query?dns={}",
+                base64::engine::general_purpose::STANDARD.encode(query_packet("example.com", 1))
+            ),
+            // 合法 base64url 但只有 4 字节
+            format!("/dns-query?dns={}", URL_SAFE_NO_PAD.encode([0u8; 4])),
+        ] {
+            let response = get(addr, &path).await;
+            assert_eq!(response.status, 400, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_payload_is_413() {
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.max_body_bytes = 64;
+        let addr = start(config).await;
+
+        let response = post(addr, "/dns-query", "application/dns-message", &[0u8; 100]).await;
+        assert_eq!(response.status, 413);
+
+        // GET 走解码后长度检查
+        let response = get(
+            addr,
+            &format!("/dns-query?dns={}", URL_SAFE_NO_PAD.encode([0u8; 100])),
+        )
+        .await;
+        assert_eq!(response.status, 413);
+    }
+
+    #[tokio::test]
+    async fn malformed_query_is_400_and_never_reaches_upstream() {
+        use std::sync::atomic::Ordering;
+
+        let (upstream, hits) = counting_upstream(Some(60)).await;
+        let addr = start(settings(upstream)).await;
+
+        // 12 字节头部，QDCOUNT = 0
+        let response = post(addr, "/dns-query", "application/dns-message", &[0u8; 12]).await;
+        assert_eq!(response.status, 400);
+
+        // 一个应答报文当查询发过来（QR = 1）
+        let mut reply = query_packet("example.com", 1);
+        reply[2] |= 0x80;
+        let response = post(addr, "/dns-query", "application/dns-message", &reply).await;
+        assert_eq!(response.status, 400);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "畸形请求不应发往上游");
+    }
+
+    #[tokio::test]
+    async fn unknown_path_is_404() {
+        let addr = start(settings(mock_upstream(Some(60)).await)).await;
+        for path in ["/", "/dns-query-x", "/dns-query/extra"] {
+            assert_eq!(get(addr, path).await.status, 404, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn head_and_other_methods_are_405() {
+        let addr = start(settings(mock_upstream(Some(60)).await)).await;
+
+        let head = send(
+            addr,
+            b"HEAD /dns-query HTTP/1.1\r\nHost: doh\r\nConnection: close\r\n\r\n".to_vec(),
+        )
+        .await;
+        assert_eq!(head.status, 405);
+
+        for method in ["PUT", "DELETE", "OPTIONS"] {
+            let raw =
+                format!("{method} /dns-query HTTP/1.1\r\nHost: doh\r\nConnection: close\r\n\r\n");
+            assert_eq!(send(addr, raw.into_bytes()).await.status, 405, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn upstream_timeout_is_504() {
+        let mut config = settings(silent_upstream().await);
+        config.upstream.timeout = Duration::from_millis(100);
+        let addr = start(config).await;
+
+        let response = get(
+            addr,
+            &format!("/dns-query?dns={}", encoded_query("example.com")),
+        )
+        .await;
+        assert_eq!(response.status, 504);
+    }
+
+    #[tokio::test]
+    async fn saturated_requests_are_503() {
+        let mut config = settings(silent_upstream().await);
+        config.upstream.timeout = Duration::from_millis(1000);
+        config.upstream.max_inflight = 1;
+        let addr = start(config).await;
+
+        let path = format!("/dns-query?dns={}", encoded_query("example.com"));
+        let first = {
+            let path = path.clone();
+            tokio::spawn(async move { get(addr, &path).await })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let response = get(addr, &path).await;
+        assert_eq!(response.status, 503);
+        assert!(response.body.is_empty(), "503 不应带正文");
+
+        assert_eq!(first.await.unwrap().status, 504);
+    }
+
+    /// 只发请求头、不发 body：请求会卡在读体阶段
+    async fn open_slow_post(addr: SocketAddr, extra_header: &str) -> tokio::net::TcpStream {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /dns-query HTTP/1.1\r\nHost: doh\r\n{extra_header}\
+             Content-Type: application/dns-message\r\nContent-Length: 100\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn slow_request_body_counts_against_the_limit() {
+        // 许可按请求持有，所以「卡在读体阶段」的请求也要占名额；
+        // 只限制上游那一段的话，慢速上传既不占名额也不会被 503
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.upstream.max_inflight = 1;
+        let addr = start(config).await;
+
+        let slow = open_slow_post(addr, "").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let response = get(
+            addr,
+            &format!("/dns-query?dns={}", encoded_query("example.com")),
+        )
+        .await;
+        assert_eq!(response.status, 503, "读请求体也应计入 max_inflight");
+        drop(slow);
+    }
+
+    #[tokio::test]
+    async fn saturation_does_not_override_auth_and_routing() {
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.upstream.max_inflight = 1;
+        config.auth.mode = AuthMode::Basic;
+        config.auth.username = "admin".to_string();
+        config.auth.password = "s3cret".to_string();
+        let addr = start(config).await;
+
+        // 带凭据的慢 POST 占住唯一名额
+        let credentials = base64::engine::general_purpose::STANDARD.encode("admin:s3cret");
+        let slow = open_slow_post(addr, &format!("Authorization: Basic {credentials}\r\n")).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        // 未知路径仍是 404，缺凭据仍是 401，都轮不到 503
+        assert_eq!(get(addr, "/nope").await.status, 404);
+        let path = format!("/dns-query?dns={}", encoded_query("example.com"));
+        assert_eq!(get(addr, &path).await.status, 401);
+
+        // 凭据齐全的主路径才吃到 503
+        let raw = format!(
+            "GET {path} HTTP/1.1\r\nHost: doh\r\nConnection: close\r\nAuthorization: Basic {credentials}\r\n\r\n"
+        );
+        assert_eq!(send(addr, raw.into_bytes()).await.status, 503);
+
+        drop(slow);
+    }
+
+    #[tokio::test]
+    async fn slow_request_body_times_out() {
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.body_read_timeout = Duration::from_millis(150);
+        let addr = start(config).await;
+
+        let mut slow = open_slow_post(addr, "").await;
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), slow.read_to_end(&mut response))
+            .await
+            .expect("应在读体超时后返回")
+            .unwrap();
+        let status_line = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        assert!(status_line.contains("408"), "应返回 408: {status_line}");
+    }
+
+    #[tokio::test]
+    async fn basic_auth_guards_the_main_path() {
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.auth.mode = AuthMode::Basic;
+        config.auth.username = "admin".to_string();
+        config.auth.password = "s3cret".to_string();
+        let addr = start(config).await;
+
+        let path = format!("/dns-query?dns={}", encoded_query("example.com"));
+        let unauthorized = get(addr, &path).await;
+        assert_eq!(unauthorized.status, 401);
+        assert!(
+            unauthorized.header("www-authenticate").is_none(),
+            "默认不回 WWW-Authenticate"
+        );
+
+        let credentials = base64::engine::general_purpose::STANDARD.encode("admin:s3cret");
+        let raw = format!(
+            "GET {path} HTTP/1.1\r\nHost: doh\r\nConnection: close\r\nAuthorization: Basic {credentials}\r\n\r\n"
+        );
+        assert_eq!(send(addr, raw.into_bytes()).await.status, 200);
+    }
+
+    #[tokio::test]
+    async fn secret_path_skips_basic_auth() {
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.auth.mode = AuthMode::Basic;
+        config.auth.username = "admin".to_string();
+        config.auth.password = "s3cret".to_string();
+        config.secret_path = Some("/dns-query-9f8a7b6c".to_string());
+        let addr = start(config).await;
+
+        let response = get(
+            addr,
+            &format!("/dns-query-9f8a7b6c?dns={}", encoded_query("example.com")),
+        )
+        .await;
+        assert_eq!(response.status, 200);
+
+        // 主路径仍然要求凭据
+        assert_eq!(
+            get(
+                addr,
+                &format!("/dns-query?dns={}", encoded_query("example.com"))
+            )
+            .await
+            .status,
+            401
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_upstream_answer_is_502() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, peer)) = socket.recv_from(&mut buf).await {
+                // 头部与问题段都对得上，但 ANCOUNT 声称有记录却没给出内容
+                let mut reply = buf[..n].to_vec();
+                reply[2] |= 0x80;
+                reply[6] = 0;
+                reply[7] = 1;
+                let _ = socket.send_to(&reply, peer).await;
+            }
+        });
+
+        let addr = start(settings(addr)).await;
+        let response = get(
+            addr,
+            &format!("/dns-query?dns={}", encoded_query("example.com")),
+        )
+        .await;
+        assert_eq!(response.status, 502);
+    }
+
+    #[tokio::test]
+    async fn unknown_path_is_404_even_when_basic_auth_is_on() {
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.auth.mode = AuthMode::Basic;
+        config.auth.username = "admin".to_string();
+        config.auth.password = "s3cret".to_string();
+        config.secret_path = Some("/dns-query-9f8a7b6c".to_string());
+        let addr = start(config).await;
+
+        // 未带凭据访问未知路径：应是 404，不能因为鉴权先命中而泄露 401
+        assert_eq!(get(addr, "/nope").await.status, 404);
+        assert_eq!(get(addr, "/").await.status, 404);
+    }
+
+    #[tokio::test]
+    async fn oversized_payload_has_no_body() {
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.max_body_bytes = 64;
+        let addr = start(config).await;
+
+        let response = post(addr, "/dns-query", "application/dns-message", &[0u8; 100]).await;
+        assert_eq!(response.status, 413);
+        assert!(response.body.is_empty(), "413 不应带任何正文");
+    }
+
+    #[tokio::test]
+    async fn ip_outside_whitelist_is_403() {
+        let mut config = settings(mock_upstream(Some(60)).await);
+        config.auth.allowed_cidrs = vec!["10.0.0.0/8".parse().unwrap()];
+        let addr = start(config).await;
+
+        let path = format!("/dns-query?dns={}", encoded_query("example.com"));
+        assert_eq!(get(addr, &path).await.status, 403);
+        assert_eq!(get(addr, "/dns-query").await.status, 403);
+    }
+}

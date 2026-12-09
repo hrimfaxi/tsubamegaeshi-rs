@@ -1,0 +1,35 @@
+[package]
+name = "doh"
+version = "0.1.0"
+edition = "2024"
+authors = ["hrimfaxi <outmatch@gmail.com>"]
+description = "RFC 8484 DNS-over-HTTPS front gateway for tsubamegaeshi-rs"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hrimfaxi/tsubamegaeshi-rs"
+keywords = ["dns", "doh", "rfc8484", "openwrt", "proxy"]
+
+[dependencies]
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "time",
+    "signal",
+    "io-util",
+    "sync",
+] }
+axum = { version = "0.8", default-features = false, features = [
+    "http1",
+    "tokio",
+    "query",
+    "tracing",
+] }
+hickory-proto = "0.24"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "local-time"] }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+base64 = "0.21"
+ipnet = "2"

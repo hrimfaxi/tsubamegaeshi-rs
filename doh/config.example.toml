@@ -1,0 +1,66 @@
+# doh 配置示例
+#
+# 全部字段可省略；省略时用内置默认值。未知字段会被拒绝（拼错即报错）。
+# 命令行参数（--listen / --path / --upstream / --log-level）优先级高于本文件。
+
+[server]
+# 明文回环模式：必须是回环地址（非回环会被校验拒绝），对外由 Caddy / Nginx
+# 终止 TLS 后转发到这里。明文模式下 Basic 凭据与 DNS 查询都是裸的，
+# 因此不允许直接对外监听。
+listen = "127.0.0.1:8053"
+# DoH 端点路径
+path = "/dns-query"
+# 可选：免 Basic 鉴权的高熵备用路径（仍受 IP 白名单约束）。
+# 这条路径**本身就是凭据**，请自行生成，不要照抄文档里的例子：
+#   printf '/dns-query-%s\n' "$(openssl rand -hex 8)"
+# 反代与本服务的日志都不要记录该路径（含 GET 的查询串），否则等同于泄露密码。
+# secret_path = "/dns-query-<自己生成>"
+# 单次请求体上限，超过返回 413
+max_body_bytes = 4096
+# 读取 POST 请求体的截止时间，超时返回 408。慢速上传否则会一直占着名额与内存。
+body_read_timeout_ms = 5000
+
+[tls]
+# 内置 TLS 模式尚未实现；启用会直接报错退出
+enabled = false
+
+[upstream]
+# 上游本地分流器（tsubamegaeshi-rs）
+addr = "127.0.0.1:5353"
+# 必须**大于**燕返 整条请求的预算。燕返 对每个请求的硬上限是
+# query_timeout_sec * 3（默认 10 秒 → 30 秒），期间可能先耗尽国内上游预算
+# 再回退国外上游；只按单次预算设，会在分流器给出结论前就合成 504。
+# 反代（Caddy / Nginx）的读超时还要再大一些，例如 35s。
+timeout_ms = 31000
+# 燕返 只监听 UDP，截断后走 TCP 必然连接失败，所以默认关闭。
+# 上游换成 unbound / dnsmasq 这类同时监听 TCP 的实现时才打开。
+#
+# 注意（已知协议偏差）：RFC 8484 §6 要求 DoH 服务端 MUST ignore 客户端在
+# EDNS 里声明的 UDP 载荷大小，本服务目前原样转发（不改写请求里的 OPT）。
+# 上游可能因此按那个较小值截断：接收缓冲开到 65535 也挡不住，UDP-only
+# 上游下这条应答只能截断着回去。
+tcp_fallback = false
+# 同时在途的**请求**上限（覆盖读请求体与上游查询）。每次查询用独立的已连接
+# UDP socket（不复用），这个值就是并发上限；达到上限时新请求直接返回 503，
+# 不排队。请求头读取超时与连接数上限请在反代侧限制。
+max_inflight = 32
+
+[auth]
+# "none" | "basic" | "ip_whitelist"
+mode = "none"
+# mode = "basic" 时必填
+# username = "admin"
+# password = "change_me_strong_password"
+# 非空时对所有路径生效，与 mode 叠加。
+#
+# 注意语义：本服务只绑回环，TCP 对端恒为本地反代，所以这里过滤的是**反代**，
+# 不是公网客户端。真实客户端的网段限制请写在 Caddy / Nginx 里
+# （不要把客户端可自设的 X-Forwarded-For 当作依据）。
+# 白名单比的是 TCP 对端地址，不必包含 server.listen（反代可能从别的地址连入）。
+# allowed_cidrs = ["127.0.0.1/32"]
+# 401 是否附带 WWW-Authenticate（默认不带，避免暴露服务特征）
+www_authenticate = false
+
+[log]
+# error | warn | info | debug
+level = "info"
