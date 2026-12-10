@@ -199,11 +199,18 @@ jobs:
       - name: Rename binary
         run: mv target/${{ matrix.target }}/release/${{ env.PACKAGE }}${{ matrix.postfix }} ${{ env.PACKAGE }}-${{ matrix.release-name || matrix.target }}${{ matrix.postfix }}
 
+      # MIPS 目标只构建根包（见 matrix 的 packages），没有 dnsgw 可搬
+      - name: Rename dnsgw binary
+        if: ${{ !matrix.packages }}
+        run: mv target/${{ matrix.target }}/release/dnsgw dnsgw-${{ matrix.release-name || matrix.target }}
+
       - name: Upload binaries
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.PACKAGE }}-${{ matrix.release-name || matrix.target }}
-          path: ${{ env.PACKAGE }}-${{ matrix.release-name || matrix.target }}${{ matrix.postfix }}
+          path: |
+            ${{ env.PACKAGE }}-${{ matrix.release-name || matrix.target }}${{ matrix.postfix }}
+            dnsgw-${{ matrix.release-name || matrix.target }}
 
 
   release:
