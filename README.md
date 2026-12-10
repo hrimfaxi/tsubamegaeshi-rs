@@ -12,7 +12,7 @@
 ![Language](https://img.shields.io/badge/Language-Rust-orange)
 ![Binary](https://img.shields.io/badge/Binary-~700KB-blueviolet)
 
-[快速上手](#-快速上手) · [工作流程](#-工作流程) · [功能概览](#-功能概览) · [配置参考](#-配置参考) · [命令行](#-命令行) · [编译](#-编译)
+[快速上手](#-快速上手) · [工作流程](#-工作流程) · [功能概览](#-功能概览) · [配置参考](#-配置参考) · [命令行](#-命令行) · [dnsgw 网关](#-dnsgw-网关) · [编译](#-编译)
 
 </div>
 
@@ -557,6 +557,37 @@ ads    = ["doubleclick.net", "googlesyndication.com"]
   -T, --check            只检查配置合法性，然后退出（返回 0 表示合法）；
                          合法时打印解析后的配置（未显式填写的默认值已回填）
 ```
+
+---
+
+## 🌐 dnsgw 网关
+
+`dnsgw/` 是仓库里的第二个包（独立 crate），把本机的燕返封装成 **DoH（RFC 8484）** 与 **DoT（RFC 7858）** 服务，供手机、浏览器这类只认这两种协议的客户端使用。
+
+它不参与根二进制的编译图：不带 `--workspace` 的 `cargo build` 只构建燕返，要用 dnsgw 得显式指定。
+
+```bash
+cargo build -p dnsgw --release
+./target/release/dnsgw --config dnsgw/config.example.toml --check    # 只校验配置
+./target/release/dnsgw --config dnsgw/config.example.toml --probe    # 部署检查：真发一次查询
+```
+
+**两种运行模式**：
+
+- **内置 TLS**（`[tls] enabled = true`）：直接绑公网地址。证书按 acme.sh 的产物设计——PEM 证书链 + PEM 私钥，EC 与 RSA 都支持。SIGHUP 重载证书，新连接用新证书，已有连接不受影响。
+- **明文回环 + 反代终止 TLS**：`server.listen` 非回环地址时配置校验直接拒绝启动——明文模式下 Basic 凭据与 DNS 查询都是裸的。
+
+**DoT 可选并存**（`[dot] listen`，必须同时启用 `[tls]`，共用同一份证书）。DoT 没有 HTTP 头，**访问控制只有 `allowed_cidrs`**：Basic 认证与 `secret_path` 对它不生效。`auth.mode = "basic"` 又没配 `allowed_cidrs` 时配置校验直接拒绝启动；反过来 `auth.mode = "none"` + 空 `allowed_cidrs` 就是公开解析器，只自用请配白名单或防火墙限源。
+
+**超时预算要比燕返的整条请求预算更大**：燕返对每个请求的硬上限是 `query_timeout_sec * 3`（默认 30 秒），期间可能先耗尽国内上游预算再回退国外。所以 `upstream.timeout_ms` 默认 31000，只按单次预算（10s）设会提前丢掉本可成功的回退结果。
+
+**已知限制**：
+
+- RFC 8484 §6 要求 `MUST ignore` 客户端在 EDNS 里声明的 UDP 载荷大小，目前是原样转发，上游可能按客户端声明的较小值截断。
+- `tcp_fallback` 默认关闭——燕返只监听 UDP，应答带 TC 之后走 TCP 必然连接被拒，默认打开等于把截断应答变成 502。上游换成 unbound / dnsmasq 这类同时监听 TCP 的实现时才打开。
+- 依赖 rustls / ring，**不支持 MIPS**，因此 MIPS 目标的 release 里没有 dnsgw 二进制。
+
+完整配置项见 `dnsgw/config.example.toml`，systemd 单元见 `dnsgw/contrib/dnsgw.service`（用 `LoadCredential=` 交付配置——里面装着 Basic 密码与 `secret_path`）。
 
 ---
 
