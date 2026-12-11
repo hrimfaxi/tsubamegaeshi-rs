@@ -389,12 +389,6 @@ impl Config {
     }
 }
 
-/// 路径只接受字面量字符（未保留字符 + `/`）。
-///
-/// axum 会把 `{name}` 解释成捕获模式、`:name` / `*name` 在注册路由时直接 panic。
-/// 更严重的是鉴权中间件拿配置字符串与请求路径做**字面**比较来决定是否要求 Basic，
-/// 一旦配置成了模式，真实请求路径与配置不等 → `require_basic` 恒为 false，
-/// 主路由的鉴权就被整条绕过。因此这里按白名单校验，不接受任何路由语法。
 fn line_column(text: &str, offset: usize) -> (usize, usize) {
     let mut offset = offset.min(text.len());
     while offset > 0 && !text.is_char_boundary(offset) {
@@ -406,6 +400,12 @@ fn line_column(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
+/// 路径只接受字面量字符（未保留字符 + `/`）。
+///
+/// axum 会把 `{name}` 解释成捕获模式、`:name` / `*name` 在注册路由时直接 panic。
+/// 更严重的是鉴权中间件拿配置字符串与请求路径做**字面**比较来决定是否要求 Basic，
+/// 一旦配置成了模式，真实请求路径与配置不等 → `require_basic` 恒为 false，
+/// 主路由的鉴权就被整条绕过。因此这里按白名单校验，不接受任何路由语法。
 fn normalize_path(raw: &str, field: &str, redact: bool) -> Result<String> {
     let trimmed = raw.trim();
     if !trimmed.starts_with('/') {
