@@ -319,9 +319,7 @@ dhcp_setting() {
 	if [ ! -f "$REDIRECT_LOCK_FILE" ]; then
 		# Backup current dnsmasq settings to lock file
 		save_dnsmasq_value rebind_protection "$(uci -q get dhcp.@dnsmasq[0].rebind_protection)"
-		save_dnsmasq_value rebind_localhost "$(uci -q get dhcp.@dnsmasq[0].rebind_localhost)"
 		save_dnsmasq_value noresolv "$(uci -q get dhcp.@dnsmasq[0].noresolv)"
-		save_dnsmasq_value resolvfile "$(uci -q get dhcp.@dnsmasq[0].resolvfile)"
 		save_dnsmasq_value cachesize "$(uci -q get dhcp.@dnsmasq[0].cachesize)"
 
 		# Backup server list (uci get outputs space-separated, split by for)
@@ -352,7 +350,9 @@ restore_dhcp_setting() {
 
 		while IFS='=' read -r key val; do
 			case "$key" in
-				rebind_protection|rebind_localhost|noresolv|resolvfile|cachesize)
+				# 后两个键新版备份不再写入（脚本从未改过它们），但仍要恢复：
+				# 升级前生成的 lock 里记着它们，不认就会把它们永久留成改动后的值
+				rebind_protection|noresolv|cachesize|rebind_localhost|resolvfile)
 					if [ "$val" = "__EMPTY__" ]; then
 						uci del "dhcp.@dnsmasq[0].$key"
 					else
