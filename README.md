@@ -120,27 +120,22 @@ init 脚本自动将 dnsmasq 上游指向燕返，dnsmasq 继续占用 53 端口
 ```mermaid
 flowchart LR
     CL["客户端<br/>（DHCP 默认 DNS = 路由器 :53）"] --> DM["dnsmasq :53<br/>本地域名 · DHCP"]
-    DM -->|"上游"| TS["燕返 :5353"]
+    DM -->|"上游"| TS["燕返 :5336<br/>（uci listen_port）"]
     TS -->|".lan / .home 等本地后缀"| DM
     TS -->|"国内域名"| CN["国内上游<br/>阿里云 + 腾讯"]
     TS -->|"其他 / 被墙域名"| FW["国外上游<br/>Cloudflare + Google<br/>（污染检测 + 竞速）"]
 ```
 
 ```bash
-uci set tsubamegaeshi-rs.service.enabled=1
+uci set tsubamegaeshi-rs.config.enabled=1
+uci commit tsubamegaeshi-rs
+/etc/init.d/tsubamegaeshi-rs enable
 /etc/init.d/tsubamegaeshi-rs start
 ```
 
-启动时自动完成：dnsmasq 上游指向 `127.0.0.1#5353`，关闭 dnsmasq 缓存和外部 DNS；停止时自动恢复原配置。
+> 节名是 `config` 而不是 `service`，`enabled` 默认为 `0`：只跑 `start` 而不设 `enabled=1`，服务会静默不启动。
 
-如需强制劫持局域网中绕过 dnsmasq 的设备（如手动设了 DNS 的手机/电脑）：
-
-```bash
-uci set tsubamegaeshi-rs.service.dns_hijack=1
-/etc/init.d/tsubamegaeshi-rs restart
-```
-
-> **注意**：`dns_hijack` 依赖 nftables（OpenWrt 23.05+ 的 fw4），旧版防火墙不支持。
+启动时自动完成：dnsmasq 上游指向 `127.0.0.1#<listen_port>`（默认 5336），关闭 dnsmasq 缓存和外部 DNS；停止时自动恢复原配置。
 
 ### 6️⃣ 验证
 
@@ -170,7 +165,7 @@ dig @127.0.0.1 www.taobao.com
 | hosts 里的 IP 写错 | `-T` 与启动都会拒绝，报 `hosts.ipv4.<域名>: invalid IP '...'`；走 uci 的 `hosts_ipv4` 节时同样以实际启动为准 |
 | 日志刷屏 | `log_level` 缺省为 `info,tsubamegaeshi_rs=debug`，稳定运行后显式设为 `"info"` |
 | marksite 不生效 | 需要系统装有 `/usr/sbin/nft` 且有执行权限；未配置 `[marksite]` 则完全不触碰 nftables |
-| OpenWrt 上"网通了但客户端无法解析" | init 脚本未正确修改 dnsmasq 配置（检查 `/etc/config/dhcp` 中是否有 `server=127.0.0.1#5353`），或 dnsmasq 未 reload |
+| OpenWrt 上"网通了但客户端无法解析" | init 脚本未正确修改 dnsmasq 配置（检查 `/etc/config/dhcp` 中是否有与 `listen_port` 一致的 `server=127.0.0.1#5336`），或 dnsmasq 未 reload |
 
 ---
 
