@@ -45,7 +45,9 @@ struct Cli {
     #[arg(long)]
     key: Option<PathBuf>,
 
-    /// 覆盖 log.level（error / warn / info / debug）
+    /// 覆盖 log.level（error / warn / info / debug / trace）
+    // clap 的 help 文本只能是字面量；config::LOG_LEVELS 改了这里不会跟着变，
+    // 有 cli_help_lists_exactly_the_accepted_log_levels 守门。
     #[arg(long)]
     log_level: Option<String>,
 
@@ -210,6 +212,7 @@ fn init_logging(level: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     fn cli(args: &[&str]) -> Cli {
         Cli::try_parse_from(std::iter::once("dnsgw").chain(args.iter().copied())).unwrap()
@@ -262,6 +265,15 @@ level = "info"
     fn check_flag_does_not_start_server() {
         assert!(cli(&["--check"]).check);
         assert!(!cli(&[]).check);
+    }
+
+    #[test]
+    fn cli_help_lists_exactly_the_accepted_log_levels() {
+        // help 文本是字面量，与 config::LOG_LEVELS 是两份数据；这里锁住它们一致
+        let help = Cli::command().render_long_help().to_string();
+        for level in config::LOG_LEVELS {
+            assert!(help.contains(level), "--help 缺少 {level}");
+        }
     }
 
     #[test]

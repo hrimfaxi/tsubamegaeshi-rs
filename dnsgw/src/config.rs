@@ -8,6 +8,9 @@ use std::time::Duration;
 pub const DEFAULT_PATH: &str = "/dns-query";
 pub const DEFAULT_MAX_BODY_BYTES: usize = 4096;
 
+/// 合法的 `log.level`。校验与报错提示共用这一份，避免列出校验并不接受的值。
+pub const LOG_LEVELS: [&str; 5] = ["error", "warn", "info", "debug", "trace"];
+
 /// 未经校验的配置，直接映射 TOML。字段全部有默认值，缺省节可省略。
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -352,13 +355,11 @@ impl Config {
         }
 
         let log_level = self.log.level.to_ascii_lowercase();
-        if !matches!(
-            log_level.as_str(),
-            "error" | "warn" | "info" | "debug" | "trace"
-        ) {
+        if !LOG_LEVELS.contains(&log_level.as_str()) {
             bail!(
-                "log.level 非法: {:?}（可选 error | warn | info | debug）",
-                self.log.level
+                "log.level 非法: {:?}（可选 {}）",
+                self.log.level,
+                LOG_LEVELS.join(" | ")
             );
         }
 
@@ -518,6 +519,26 @@ level = "DEBUG"
         assert!(s.auth.requires_basic());
         assert!(s.auth.ip_filter_enabled());
         assert_eq!(s.log_level, "debug");
+    }
+
+    #[test]
+    fn log_level_validation_and_error_share_one_list() {
+        let s = parse("[log]\nlevel = \"TRACE\"\n").expect("trace 应被接受");
+        assert_eq!(s.log_level, "trace");
+
+        // 报错里必须列出全部合法值，否则用户会被告知一个不存在的限制
+        let err = parse("[log]\nlevel = \"verbose\"\n")
+            .unwrap_err()
+            .to_string();
+        for level in LOG_LEVELS {
+            assert!(err.contains(level), "报错缺少 {level}: {err}");
+        }
+        for level in LOG_LEVELS {
+            assert!(
+                parse(&format!("[log]\nlevel = \"{level}\"\n")).is_ok(),
+                "{level} 应被接受"
+            );
+        }
     }
 
     #[test]

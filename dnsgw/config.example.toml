@@ -94,5 +94,5 @@ mode = "none"
 www_authenticate = false
 
 [log]
-# error | warn | info | debug
+# error | warn | info | debug | trace
 level = "info"
