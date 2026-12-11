@@ -3,6 +3,7 @@ use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// TOML 中接受单个字符串或字符串数组，统一归一化为 Vec。
 ///
@@ -265,13 +266,18 @@ impl Config {
         }
 
         if let Some(hosts) = &self.hosts {
+            // 这里一并校验 IP 语法：parse_hosts() 遇到非法 IP 会 panic，-T 必须先把住
             let check_hosts = |table: &HashMap<String, OneOrMany>,
-                               label: &str|
+                               label: &str,
+                               check_ip: fn(&str) -> bool|
              -> anyhow::Result<()> {
                 let mut seen = HashSet::new();
                 for (domain, entry) in table {
                     if entry.0.is_empty() {
                         bail!("{label}.{domain}: IP list cannot be empty");
+                    }
+                    if let Some(bad) = entry.0.iter().find(|ip| !check_ip(ip)) {
+                        bail!("{label}.{domain}: invalid IP '{bad}'");
                     }
                     let canonical = crate::domain_utils::canonical_domain(domain);
                     if !seen.insert(canonical.clone()) {
@@ -281,10 +287,10 @@ impl Config {
                 Ok(())
             };
             if let Some(ipv4) = &hosts.ipv4 {
-                check_hosts(ipv4, "hosts.ipv4")?;
+                check_hosts(ipv4, "hosts.ipv4", |s| s.parse::<Ipv4Addr>().is_ok())?;
             }
             if let Some(ipv6) = &hosts.ipv6 {
-                check_hosts(ipv6, "hosts.ipv6")?;
+                check_hosts(ipv6, "hosts.ipv6", |s| s.parse::<Ipv6Addr>().is_ok())?;
             }
         }
 
@@ -486,6 +492,37 @@ mod tests {
         cfg.hosts = Some(HostsTables {
             ipv4: Some(ipv4),
             ipv6: None,
+        });
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_validate_hosts_rejects_invalid_ip() {
+        let mut cfg = valid_config();
+        let mut ipv4 = HashMap::new();
+        ipv4.insert(
+            "bad.example.com".to_string(),
+            OneOrMany(vec!["1.2.3.256".to_string()]),
+        );
+        cfg.hosts = Some(HostsTables {
+            ipv4: Some(ipv4),
+            ipv6: None,
+        });
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("invalid IP '1.2.3.256'"), "{err}");
+    }
+
+    #[test]
+    fn test_validate_hosts_rejects_v4_in_ipv6_table() {
+        let mut cfg = valid_config();
+        let mut ipv6 = HashMap::new();
+        ipv6.insert(
+            "bad.example.com".to_string(),
+            OneOrMany(vec!["1.2.3.4".to_string()]),
+        );
+        cfg.hosts = Some(HostsTables {
+            ipv4: None,
+            ipv6: Some(ipv6),
         });
         assert!(cfg.validate().is_err());
     }
