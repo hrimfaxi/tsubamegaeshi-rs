@@ -1,6 +1,6 @@
 [package]
 name = "tsubamegaeshi-rs"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 authors = ["hrimfaxi <outmatch@gmail.com>"]
 description = "燕返 — Lightweight dual-rail DNS splitter with IP-based geo decisions, caching, and Xray integration"
