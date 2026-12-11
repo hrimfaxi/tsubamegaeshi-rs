@@ -167,7 +167,7 @@ dig @127.0.0.1 www.taobao.com
 |---|---|
 | 启动直接退出 | `mmdb_path` 是必填项，mmdb 文件缺失或损坏会拒绝启动 |
 | 改配置不生效 | 没有热加载，改完 `config.toml` 重启进程生效 |
-| 启动 panic 提到 hosts | hosts 里写错了 IP；`-T` 只校验结构，不校验 IP 语法，以实际启动为准 |
+| hosts 里的 IP 写错 | `-T` 与启动都会拒绝，报 `hosts.ipv4.<域名>: invalid IP '...'`；走 uci 的 `hosts_ipv4` 节时同样以实际启动为准 |
 | 日志刷屏 | `log_level` 缺省为 `info,tsubamegaeshi_rs=debug`，稳定运行后显式设为 `"info"` |
 | marksite 不生效 | 需要系统装有 `/usr/sbin/nft` 且有执行权限；未配置 `[marksite]` 则完全不触碰 nftables |
 | OpenWrt 上"网通了但客户端无法解析" | init 脚本未正确修改 dnsmasq 配置（检查 `/etc/config/dhcp` 中是否有 `server=127.0.0.1#5353`），或 dnsmasq 未 reload |
@@ -533,7 +533,7 @@ social = ["facebook.com", "instagram.com", "tiktok.com"]
 ads    = ["doubleclick.net", "googlesyndication.com"]
 ```
 
-启动时会做配置校验，不合法直接报错退出，包括：`max_in_flight` / `query_timeout_sec` 为 0、上游列表为空、布隆误判率不在 (0, 1) 开区间、marksite 分组名含非法字符、hosts 条目为空或规范化后重复。可以用 `-T` 在不启动服务的情况下预检。
+启动时会做配置校验，不合法直接报错退出，包括：`max_in_flight` / `query_timeout_sec` 为 0、上游列表为空、布隆误判率不在 (0, 1) 开区间、marksite 分组名含非法字符、hosts 条目为空 / IP 语法非法 / 规范化后重复。可以用 `-T` 在不启动服务的情况下预检。
 
 ### 规则文件格式
 
