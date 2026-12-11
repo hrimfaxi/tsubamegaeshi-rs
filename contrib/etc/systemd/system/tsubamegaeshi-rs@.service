@@ -1,0 +1,75 @@
+[Unit]
+Description=Tsubamegaeshi DNS proxy (instance %i)
+Documentation=https://github.com/hrimfaxi/tsubamegaeshi-rs
+After=network-online.target
+Wants=network-online.target
+
+# StartLimit* 属于 [Unit]，写在 [Service] 里会被 systemd 静默忽略、退回默认的
+# 10s/5 次。放在这里才是真的 60s 内最多起 3 次。
+StartLimitIntervalSec=60s
+StartLimitBurst=3
+
+[Service]
+# Type=exec 而不是 simple：simple 在 fork 完就算启动成功，二进制不可执行（权限、
+# 架构不符）这类错误传不出来，`systemctl restart` 仍会返回 0。exec 要等到 execve
+# 成功才算起来，失败会真的报错。它仍然不代表程序已经读完列表、开始监听。
+Type=exec
+
+# 模板实例：tsubamegaeshi-rs@<名字>.service，配置文件是
+# /etc/tsubamegaeshi-rs/<名字>.toml。一台机器上要跑多份配置就启用多个实例。
+ExecStart=/usr/local/bin/tsubamegaeshi-rs -c /etc/tsubamegaeshi-rs/%i.toml
+
+Restart=on-failure
+RestartSec=5
+
+DynamicUser=yes
+
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# /etc 在 ProtectSystem=strict 下已经是只读的，这条只是把意图写明白。
+# 前缀 `-` 不能省：目录不存在时它让 systemd 跳过而不是在命名空间初始化阶段
+# 直接失败（226/NAMESPACE），否则一份还没放配置的新机器根本起不来。
+ReadOnlyPaths=-/etc/tsubamegaeshi-rs
+
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+
+# 默认监听 5336，不需要低端口权限；只有把 listen 改到 <1024（例如 53）时
+# 才需要这两个 capability。
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# 刻意不开 MemoryDenyWriteExecute：UPX 压缩过的产物自解压时要先写一段可执行内存
+# 再跳进去，开了 W^X 就会在启动 61ms 后 SIGSEGV（手动跑同一个二进制却一切正常，
+# 极难定位）。小机器上 UPX 压过的二进制是常见部署形态，所以这里保留兼容性。
+RemoveIPC=yes
+
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+LimitNOFILE=1048576
+LimitNPROC=512
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=tsubamegaeshi-rs-%i
+
+[Install]
+WantedBy=multi-user.target

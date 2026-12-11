@@ -72,6 +72,48 @@ fetch() {
   }
 }
 
+# 重启服务让新列表生效。systemd 机器上服务是模板实例
+# （tsubamegaeshi-rs@config.service），`service tsubamegaeshi-rs restart` 找不到它：
+# Arch 上根本没有 service 命令，Ubuntu 上会去找不存在的 tsubamegaeshi-rs.service。
+# 于是列表更新成功、进程却一直用着旧表。OpenWrt 没有 systemctl，仍走 service。
+restart_service() {
+  if command -v systemctl >/dev/null 2>&1; then
+    # 不加 --all：--all 会把已停用（inactive）的实例也列出来，而 restart 会把它们
+    # 启动起来，等于撤销管理员有意的停机。failed 实例不加 --all 也是可见的，照样
+    # 能救回来（`list-units` 默认排除的只是 dead/inactive）。
+    # 查询失败必须冒出来：awk 读到空输入也会成功退出，静默回退会掩盖 systemctl
+    # 自己的错误，把「查不到」伪装成「没有实例」。
+    if ! _units="$(systemctl list-units --type=service --plain --no-legend \
+      'tsubamegaeshi-rs@*.service')"; then
+      echo "[x] systemctl list-units failed, cannot tell which instances to restart" >&2
+      return 1
+    fi
+    _units="$(printf '%s\n' "$_units" | awk 'NF {print $1}')"
+    if [ -n "$_units" ]; then
+      # shellcheck disable=SC2086
+      systemctl restart $_units
+      _rc=$?
+      # 0 才算重启了；否则把状态原样交给调用方，别用一句 echo 把它冲掉
+      [ "$_rc" -eq 0 ] && echo "[✓] restarted"
+      return "$_rc"
+    fi
+    # 模板装了但实例全停用：这是有意的停机，别去碰一个大概率不存在的服务名。
+    # 这里不能用 `systemctl cat`：它非零既可能是模板不存在，也可能是管理接口断了，
+    # 把后者当成「没有模板」就会回退到错误的 service 单元。分两步——先确认查询
+    # 本身成功，再按单元名精确匹配。
+    if ! _tpl="$(systemctl list-unit-files --type=service --plain --no-legend \
+      'tsubamegaeshi-rs@.service')"; then
+      echo "[x] systemctl list-unit-files failed, cannot tell if the template exists" >&2
+      return 1
+    fi
+    if printf '%s\n' "$_tpl" | awk '$1 == "tsubamegaeshi-rs@.service" { f = 1 } END { exit !f }'; then
+      echo "[=] no running tsubamegaeshi-rs@* instance, skip restart"
+      return 0
+    fi
+  fi
+  service tsubamegaeshi-rs restart
+}
+
 echo "[*] updating mmdb..."
 
 # =======================
@@ -189,7 +231,12 @@ fi
 # -----------------------
 if [ "$UPDATED" -eq 1 ]; then
   echo "[✓] updated, need restart"
-  service tsubamegaeshi-rs restart
+  # 重启失败必须报出来：不重启等于新列表没生效，静默成功是最坏的失败。
+  # 成功时不在这里补一句「restarted」——跳过分枝也返回 0，那句会变成假话。
+  restart_service || {
+    echo "[x] restart failed, new lists are not loaded" >&2
+    exit 1
+  }
   exit 0
 else
   echo "[✓] no changes"

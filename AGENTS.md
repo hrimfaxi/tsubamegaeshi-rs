@@ -16,7 +16,10 @@ cargo test -- <module_name>          # 运行单个模块的测试，如 `cargo 
 cargo test --workspace               # 根包 + dnsgw 一起测
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check           # 格式检查
+sh scripts/test_update_restart.sh    # 更新脚本 restart 分支的测试（不走 cargo）
 ```
+
+`contrib/` 里的 shell 只有一处带测试：`scripts/test_update_restart.sh` 用假的 `systemctl` / `service` 驱动 `update_tsubamegaeshi_files.sh` 里真实的 `restart_service`，断言退出码与输出。改那个函数就顺手跑一遍——它覆盖的是「脚本报了成功但服务没重启」这类只能靠日志看出来的错。
 
 `cargo build` / `cargo test` 不带 `--workspace` 时**只作用于根包**，OpenWrt 脚本与 Makefile 因此不会顺带构建 `dnsgw`。CI 用的是 `--all`（即 `--workspace`），两边都会跑到——**但 MIPS 目标除外**：`dnsgw` 依赖 rustls/ring，ring 的 perlasm 只有 x86 / x86_64 / arm / aarch64 四个后端，**MIPS 明确不支持**（aws-lc-rs 同样不支持，且目标覆盖更窄），所以那四个矩阵项只构建 / lint 根包（见 `release.yml` 的 `packages` 字段）。OpenWrt 上只部署主程序，不部署 `dnsgw`。
 
@@ -153,6 +156,6 @@ master 发布 nightly（`latest` tag）。本地提交前跑的那三条命令�
 
 ## 不存在的内容
 
-- 无集成测试（所有测试为模块内联单元测试）
+- 无集成测试（Rust 侧所有测试为模块内联单元测试；唯一的跨文件测试是 `scripts/test_update_restart.sh`，测的是 shell）
 - 无 `rustfmt.toml` 或 `clippy.toml`——使用默认配置
 - 无 benchmark
