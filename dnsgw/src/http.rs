@@ -804,6 +804,9 @@ mod tests {
         )
     }
 
+    // rustls 0.23.49 起 `ClientConfig::builder` 标了 deprecated。它用的是进程默认 provider，
+    // 而这里的 `install_crypto_provider` 已经装好 ring；测试里沿用这个取舍。
+    #[allow(deprecated)]
     fn client_config(trusted: rustls::pki_types::CertificateDer<'static>) -> rustls::ClientConfig {
         install_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();

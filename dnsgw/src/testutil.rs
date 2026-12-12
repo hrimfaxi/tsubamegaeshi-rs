@@ -39,6 +39,9 @@ pub fn test_pki(common_name: &str) -> (String, String, rustls::pki_types::Certif
 }
 
 /// 只信任给定 CA 的客户端配置
+// rustls 0.23.49 起 `ClientConfig::builder` 标了 deprecated。它用的是进程默认 provider，
+// 而上面的 `install_crypto_provider` 已经装好 ring；测试里沿用这个取舍，不额外拆一套 provider。
+#[allow(deprecated)]
 pub fn client_config(trusted: rustls::pki_types::CertificateDer<'static>) -> rustls::ClientConfig {
     crate::http::install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
