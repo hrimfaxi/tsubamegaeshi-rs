@@ -39,6 +39,21 @@
 
 ## 🚀 快速上手
 
+### 0️⃣ 一键安装（systemd）
+
+没有 OpenWrt / 想在自己机器上跑，一条命令装完——下载 musl 静态二进制（不依赖宿主机的 glibc 版本）、拉好 mmdb 与各类列表、生成配置、装模板单元并启动：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hrimfaxi/tsubamegaeshi-rs/master/scripts/linux_install.sh | sudo sh
+```
+
+默认实例名 `config`，落地为 `tsubamegaeshi-rs@config.service` + `/etc/tsubamegaeshi-rs/config.toml`，**只监听 `127.0.0.1:5336`**——装完不会顺手对外开放一个 DNS 解析器。
+
+- 已存在的配置和列表不会被覆盖，`--force` 才整份重新生成。
+- 配置校验不通过就原地中止，新二进制和新配置都不会落到生产路径上。
+- 多实例只隔离配置与服务名，二进制和模板单元是共享的。
+- 监听地址、实例名、`--root` staging 等参数见脚本的 `--help`。
+
 ### 1️⃣ 准备文件
 
 | 文件 | 必需？ | 说明 |
@@ -67,7 +82,7 @@ echo '0 3 * * 0 /usr/libexec/update_tsubamegaeshi_files.sh' >> /etc/crontabs/roo
 新建 `config.toml`，只填必填项即可跑起来：
 
 ```toml
-listen            = "0.0.0.0:5353"
+listen            = "0.0.0.0:5336"
 
 # 国内：阿里云 + 腾讯 DNSPod，各带 v4/v6
 domestic_upstream = [
@@ -425,7 +440,7 @@ ipv4_only_domains = ["example.com"]
 # config.toml
 
 # ---------- 基本 ----------
-listen = "0.0.0.0:5353"               # 【必填】监听地址，也支持 "[::]:5353"（双栈）
+listen = "0.0.0.0:5336"               # 【必填】监听地址，也支持 "[::]:5336"（双栈）
 
 # ---------- 上游服务器 ----------
 # 支持 "ip"、"ip:port"、"[v6]:port"、裸 IPv6 四种写法，省略端口时默认 53

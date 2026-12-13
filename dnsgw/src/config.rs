@@ -95,7 +95,7 @@ impl Default for Server {
 impl Default for Upstream {
     fn default() -> Self {
         Self {
-            addr: "127.0.0.1:5353".to_string(),
+            addr: "127.0.0.1:5336".to_string(),
             // 必须大于上游分流器**整条请求**的预算：燕返 对每个请求的硬上限是
             // query_timeout_sec * 3（server.rs 的 `timeout(server.timeout * 3, ...)`，
             // 默认 10s → 30s），期间可能先耗尽国内上游的预算再回退国外。
@@ -465,7 +465,7 @@ mod tests {
         assert_eq!(s.path, DEFAULT_PATH);
         assert_eq!(s.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
         assert_eq!(s.body_read_timeout, Duration::from_millis(5000));
-        assert_eq!(s.upstream.addr, "127.0.0.1:5353".parse().unwrap());
+        assert_eq!(s.upstream.addr, "127.0.0.1:5336".parse().unwrap());
         assert_eq!(s.upstream.timeout, Duration::from_millis(31000));
         assert!(
             !s.upstream.tcp_fallback,

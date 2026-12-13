@@ -17,9 +17,12 @@ cargo test --workspace               # 根包 + dnsgw 一起测
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check           # 格式检查
 sh scripts/test_update_restart.sh    # 更新脚本 restart 分支的测试（不走 cargo）
+sh scripts/test_linux_install.sh     # systemd 安装脚本的离线测试（不走 cargo）
 ```
 
 `contrib/` 里的 shell 只有一处带测试：`scripts/test_update_restart.sh` 用假的 `systemctl` / `service` 驱动 `update_tsubamegaeshi_files.sh` 里真实的 `restart_service`，断言退出码与输出。改那个函数就顺手跑一遍——它覆盖的是「脚本报了成功但服务没重启」这类只能靠日志看出来的错。
+
+`scripts/linux_install.sh`（systemd 一键安装）另有一份离线测试 `scripts/test_linux_install.sh`：不联网、不碰 `/`，安装全落在 `--root` 沙箱里、二进制用桩。它盯两件事——内嵌的模板单元必须和 `contrib/etc/systemd/system/tsubamegaeshi-rs@.service` **逐字节一致**（改单元要改两处，测试会拦），以及架构 → 产物名的映射。安装脚本一律下 **musl 静态**产物，不做 libc 判定。
 
 `cargo build` / `cargo test` 不带 `--workspace` 时**只作用于根包**，OpenWrt 脚本与 Makefile 因此不会顺带构建 `dnsgw`。CI 用的是 `--all`（即 `--workspace`），两边都会跑到——**但 MIPS 目标除外**：`dnsgw` 依赖 rustls/ring，ring 的 perlasm 只有 x86 / x86_64 / arm / aarch64 四个后端，**MIPS 明确不支持**（aws-lc-rs 同样不支持，且目标覆盖更窄），所以那四个矩阵项只构建 / lint 根包（见 `release.yml` 的 `packages` 字段）。OpenWrt 上只部署主程序，不部署 `dnsgw`。
 
@@ -93,7 +96,7 @@ OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开�
 
 ## dnsgw（DoH / DoT 前置网关）
 
-`dnsgw/` 是独立 crate（workspace 成员），把上游本地分流器（`127.0.0.1:5353`）封装成 RFC 8484 DoH / RFC 7858 DoT 服务。引入 `axum` / `hyper` 等依赖，因此**刻意不放在根包里**，根二进制的编译图不受影响。
+`dnsgw/` 是独立 crate（workspace 成员），把上游本地分流器（`127.0.0.1:5336`）封装成 RFC 8484 DoH / RFC 7858 DoT 服务。引入 `axum` / `hyper` 等依赖，因此**刻意不放在根包里**，根二进制的编译图不受影响。
 
 | 模块 | 职责 |
 |---|---|

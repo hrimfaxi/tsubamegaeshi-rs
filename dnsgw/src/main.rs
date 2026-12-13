@@ -227,7 +227,7 @@ listen = "127.0.0.1:8053"
 path = "/dns-query"
 
 [upstream]
-addr = "127.0.0.1:5353"
+addr = "127.0.0.1:5336"
 
 [log]
 level = "info"
