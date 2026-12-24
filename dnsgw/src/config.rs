@@ -255,6 +255,9 @@ impl Config {
             .listen
             .parse()
             .with_context(|| format!("server.listen 非法: {:?}", self.server.listen))?;
+        if listen.port() == 0 {
+            bail!("server.listen 的端口不能为 0");
+        }
         // 明文模式下 Basic 凭据与 DNS 查询都是明文，对外监听等于把它们交给整条链路，
         // 所以只允许回环；启用内置 TLS 后才允许绑公网地址。
         if tls.is_none() && !listen.ip().is_loopback() {
@@ -322,6 +325,9 @@ impl Config {
             .addr
             .parse()
             .with_context(|| format!("upstream.addr 非法: {:?}", self.upstream.addr))?;
+        if addr.port() == 0 {
+            bail!("upstream.addr 的端口不能为 0");
+        }
         if self.upstream.timeout_ms == 0 {
             bail!("upstream.timeout_ms 必须大于 0");
         }
@@ -596,6 +602,10 @@ level = "DEBUG"
                 "必须是回环地址",
             ),
             ("[server]\nlisten = \"[::]:8053\"\n", "必须是回环地址"),
+            (
+                "[server]\nlisten = \"127.0.0.1:0\"\n",
+                "server.listen 的端口不能为 0",
+            ),
             ("[server]\npath = \"dns-query\"\n", "必须以 / 开头"),
             ("[server]\npath = \"/a?b\"\n", "只能由字母"),
             ("[server]\npath = \"/a\"\nsecret_path = \"/a/\"\n", "不能与"),
@@ -605,6 +615,10 @@ level = "DEBUG"
                 "body_read_timeout_ms",
             ),
             ("[upstream]\naddr = \"1.1.1.1\"\n", "upstream.addr"),
+            (
+                "[upstream]\naddr = \"127.0.0.1:0\"\n",
+                "upstream.addr 的端口不能为 0",
+            ),
             ("[upstream]\ntimeout_ms = 0\n", "timeout_ms"),
             ("[upstream]\nmax_inflight = 0\n", "max_inflight"),
             ("[auth]\nmode = \"jwt\"\n", "auth.mode"),
