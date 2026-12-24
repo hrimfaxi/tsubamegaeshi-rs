@@ -249,6 +249,40 @@ mod tests {
         addr
     }
 
+    /// 绑一对**同端口**的 UDP/TCP mock 上游。
+    ///
+    /// UDP 与 TCP 的端口空间各自独立，所以 `bind(":0")` 抽到的端口号**通常**能
+    /// 再给 TCP 用；但那个号在 TCP 侧可能已被占住（并行测试的监听、上一轮连接留
+    /// 下的 TIME_WAIT），此时 `TcpListener::bind` 直接 EADDRINUSE。UDP 端口是随机
+    /// 抽的，换一个重试即可。
+    async fn bind_udp_tcp_pair() -> (UdpSocket, TcpListener, SocketAddr) {
+        for _ in 0..50 {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = udp.local_addr().unwrap();
+            if let Ok(tcp) = TcpListener::bind(addr).await {
+                return (udp, tcp, addr);
+            }
+        }
+        panic!("50 次都没能在同一个端口号上同时绑到 UDP 与 TCP");
+    }
+
+    /// 上面那个 helper 的**前提**：UDP 与 TCP 的端口空间独立（所以同一个端口号
+    /// 能一边 UDP 一边 TCP），但 TCP 侧自己不许有两个监听者（所以同端口配对会失败、
+    /// 必须换端口重试）。前提破了这个 helper 就该跟着改。
+    #[tokio::test]
+    async fn udp_can_share_a_port_number_with_a_tcp_listener() {
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = busy.local_addr().unwrap();
+
+        let udp = UdpSocket::bind(addr).await.unwrap();
+        assert_eq!(udp.local_addr().unwrap(), addr, "UDP 侧应能绑同一个端口号");
+
+        assert!(
+            TcpListener::bind(addr).await.is_err(),
+            "TCP 侧同端口号第二个监听者必须失败"
+        );
+    }
+
     #[tokio::test]
     async fn forwards_udp_query_and_returns_answer() {
         let addr = mock_udp(|request| vec![as_response(request.to_vec(), false)]).await;
@@ -316,9 +350,7 @@ mod tests {
 
     #[tokio::test]
     async fn truncated_udp_answer_triggers_tcp_retry() {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = bind_udp_tcp_pair().await;
 
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
@@ -348,10 +380,8 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_failure_reports_bad_gateway_error() {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        // 自己占住同端口的 TCP，避免「无监听者」依赖端口空闲（并行测试可能抢到同一个端口号）
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        // 自己占住同端口的 TCP，避免「无监听者」依赖端口空闲
+        let (udp, tcp, addr) = bind_udp_tcp_pair().await;
 
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
@@ -386,9 +416,7 @@ mod tests {
     #[tokio::test]
     async fn probe_uses_independent_deadlines_for_udp_and_tcp() {
         // UDP 收到但不回（吃满整段预算），TCP 正常应答
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = TcpListener::bind(addr).await.unwrap();
+        let (udp, tcp, addr) = bind_udp_tcp_pair().await;
 
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
