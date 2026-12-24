@@ -351,7 +351,8 @@ ipv4_only_domains = ["example.com"]
 ### 缓存
 
 - 基于 LRU 的内存缓存，键为「域名 + 查询类型」，条目数可配置
-- 只缓存 NOERROR 且含应答记录、TTL 大于 0 的响应；TTL 取应答中所有记录的最小值，到期自动淘汰
+- 正向缓存 NOERROR 且含所问类型应答记录、TTL 大于 0 的响应；TTL 取应答中所有记录的最小值，到期自动淘汰
+- 否定缓存 NXDOMAIN 与 NODATA（NOERROR 但 Answer 里没有所问类型的记录）：寿命取 Authority 段 SOA 的 `min(记录 TTL, MINIMUM)` 并封顶 60 秒；没有 SOA 或算出来为 0 则不缓存。SERVFAIL / REFUSED 等其他错误不缓存
 - 命中时重写 DNS 事务 ID 后回包，对客户端完全透明
 - `cache_size = 0` 可整体关闭缓存
 

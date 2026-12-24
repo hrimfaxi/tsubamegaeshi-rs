@@ -22,8 +22,8 @@ use crate::cache::DnsCache;
 use crate::config::OneOrMany;
 use crate::dns_utils::{
     AddressQueryKind, build_a_multi_response, build_a_response, build_aaaa_multi_response,
-    build_aaaa_response, build_nodata_response, build_servfail_response, debug_print_first_ip,
-    response_cache_ttl,
+    build_aaaa_response, build_nodata_response, build_servfail_response, cache_effective_ttl,
+    debug_print_first_ip,
 };
 use crate::domain_utils::{DomainList, canonical_domain};
 use crate::gfwlist::BloomDomainChecker;
@@ -1465,17 +1465,20 @@ impl DnsServer {
 
     /// 同 cache_and_mark_if_ok，但接受已解析的 Message 避免重复解析
     async fn cache_and_mark_if_ok_msg(&self, msg: &Message, resp: &[u8], domain: &str, qtype: u16) {
-        if msg.response_code() != ResponseCode::NoError {
+        let rcode = msg.response_code();
+        if rcode != ResponseCode::NoError && rcode != ResponseCode::NXDomain {
             return;
         }
 
         let ips = extract_answer_ips(resp).ok();
         if let Some(cache) = &self.cache
-            && let Some(ttl) = response_cache_ttl(msg)
+            && let Some(ttl) = cache_effective_ttl(msg)
         {
             cache.put_with_ttl(domain, qtype, resp, ttl).await;
         }
-        self.apply_mark_sites_inner(resp, domain, ips).await;
+        if rcode == ResponseCode::NoError {
+            self.apply_mark_sites_inner(resp, domain, ips).await;
+        }
     }
 }
 
@@ -1963,6 +1966,129 @@ mod tests {
             );
             assert_eq!(after, expected_hits, "{name} 走向了错误的上游");
         }
+    }
+
+    #[tokio::test]
+    async fn test_cache_and_mark_if_ok_msg_caches_nxdomain() {
+        use hickory_proto::rr::rdata::SOA;
+
+        let cache = DnsCache::new(std::num::NonZeroUsize::new(16).unwrap());
+        let server = test_server(
+            false,
+            "127.0.0.1:9".parse().unwrap(),
+            None,
+            None,
+            Some(cache),
+        )
+        .await;
+
+        let mut msg = Message::new();
+        msg.set_id(0x1111);
+        msg.set_message_type(MessageType::Response);
+        msg.set_response_code(ResponseCode::NXDomain);
+        let name = Name::from_ascii("nx.example").unwrap();
+        msg.add_query(Query::query(name.clone(), RecordType::A));
+        msg.add_name_server(Record::from_rdata(
+            name,
+            300,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns.example").unwrap(),
+                Name::from_ascii("admin.example").unwrap(),
+                1,
+                7200,
+                3600,
+                86400,
+                30,
+            )),
+        ));
+        let resp = msg.to_vec().unwrap();
+
+        server
+            .cache_and_mark_if_ok_msg(&msg, &resp, "nx.example", 1)
+            .await;
+
+        assert!(
+            server
+                .cache
+                .as_ref()
+                .unwrap()
+                .get_response("nx.example", 1, 0x2222)
+                .await
+                .is_some(),
+            "上游返回的 NXDOMAIN 应写入否定缓存"
+        );
+
+        // 同样是带 SOA 的应答，SERVFAIL 不能被缓存
+        let mut servfail = msg;
+        servfail.set_response_code(ResponseCode::ServFail);
+        let servfail_resp = servfail.to_vec().unwrap();
+        server
+            .cache_and_mark_if_ok_msg(&servfail, &servfail_resp, "err.example", 1)
+            .await;
+        assert!(
+            server
+                .cache
+                .as_ref()
+                .unwrap()
+                .get_response("err.example", 1, 0x3333)
+                .await
+                .is_none(),
+            "SERVFAIL 不应写入缓存"
+        );
+    }
+
+    /// 端到端：上游回带 SOA 的 NXDOMAIN 时，第一次查询后应进入否定缓存，
+    /// 第二次同域名同类型查询不再打上游
+    #[tokio::test]
+    async fn test_upstream_nxdomain_is_negatively_cached_end_to_end() {
+        use hickory_proto::rr::rdata::SOA;
+
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = socket.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut buf = [0u8; RECV_BUF_SIZE];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut msg) = Message::from_vec(&buf[..len]) else {
+                    continue;
+                };
+                msg.set_message_type(MessageType::Response);
+                msg.set_response_code(ResponseCode::NXDomain);
+                let name = msg.query().unwrap().name().clone();
+                msg.add_name_server(Record::from_rdata(
+                    name,
+                    300,
+                    RData::SOA(SOA::new(
+                        Name::from_ascii("ns.example").unwrap(),
+                        Name::from_ascii("admin.example").unwrap(),
+                        1,
+                        7200,
+                        3600,
+                        86400,
+                        30,
+                    )),
+                ));
+                let _ = socket.send_to(&msg.to_vec().unwrap(), peer).await;
+            }
+        });
+
+        let cache = DnsCache::new(std::num::NonZeroUsize::new(16).unwrap());
+        let server = test_server(false, upstream_addr, None, None, Some(cache)).await;
+
+        let first = ask(&server, "missing.example", RecordType::A).await;
+        assert_eq!(first.response_code(), ResponseCode::NXDomain);
+        let after_first = hits.load(Ordering::SeqCst);
+        assert!(after_first >= 1, "第一次查询应到达上游");
+
+        let second = ask(&server, "missing.example", RecordType::A).await;
+        assert_eq!(second.response_code(), ResponseCode::NXDomain);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            after_first,
+            "第二次查询应命中否定缓存，不再打上游"
+        );
     }
 
     // ========== parse_hosts ==========

@@ -1,4 +1,4 @@
-use crate::dns_utils::response_cache_ttl;
+use crate::dns_utils::cache_effective_ttl;
 use hickory_proto::op::Message;
 use lru::LruCache;
 use std::num::NonZeroUsize;
@@ -69,13 +69,7 @@ impl DnsCache {
             return;
         };
 
-        if msg.response_code() != hickory_proto::op::ResponseCode::NoError
-            || msg.answers().is_empty()
-        {
-            return;
-        }
-
-        let Some(effective_ttl) = response_cache_ttl(&msg) else {
+        let Some(effective_ttl) = cache_effective_ttl(&msg) else {
             debug!("[{}] {} ttl=0", skip_tag, domain);
             return;
         };
@@ -85,7 +79,7 @@ impl DnsCache {
     }
 
     /// 直接以给定 TTL 写入缓存，跳过响应解析和校验。
-    /// 调用方必须确保 response 是 NoError 且 answers 非空。
+    /// 调用方必须已经通过 `cache_effective_ttl` 等逻辑确认可以缓存。
     pub async fn put_with_ttl(&self, domain: &str, qtype_num: u16, response: &[u8], ttl_secs: u64) {
         if ttl_secs == 0 {
             return;
@@ -246,6 +240,84 @@ mod tests {
 
         let got = cache.get_response("example.com", 1, 1).await;
         assert!(got.is_none());
+    }
+
+    // ========== 否定应答缓存（NXDOMAIN / NODATA） ==========
+
+    fn negative_response_bytes(id: u16, rcode: ResponseCode, with_soa: bool) -> Vec<u8> {
+        use hickory_proto::rr::rdata::SOA;
+
+        let mut msg = Message::new();
+        msg.set_id(id);
+        msg.set_message_type(MessageType::Response);
+        msg.set_response_code(rcode);
+        let name = Name::from_ascii("example.com").unwrap();
+        msg.add_query(Query::query(name.clone(), RecordType::A));
+        if with_soa {
+            msg.add_name_server(Record::from_rdata(
+                name,
+                300,
+                RData::SOA(SOA::new(
+                    Name::from_ascii("ns.example.com").unwrap(),
+                    Name::from_ascii("admin.example.com").unwrap(),
+                    1,
+                    7200,
+                    3600,
+                    86400,
+                    60,
+                )),
+            ));
+        }
+        msg.to_vec().unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_cache_nxdomain_with_soa_is_cached() {
+        let cache = DnsCache::new(NonZeroUsize::new(10).unwrap());
+        let resp = negative_response_bytes(7, ResponseCode::NXDomain, true);
+
+        cache
+            .put_response("missing.example", 1, &resp, "SKIP")
+            .await;
+
+        let got = cache.get_response("missing.example", 1, 0xBEEF).await;
+        assert!(got.is_some(), "带 SOA 的 NXDOMAIN 应被否定缓存");
+        assert_eq!(&got.unwrap()[0..2], &[0xBE, 0xEF]);
+    }
+
+    #[tokio::test]
+    async fn test_cache_nodata_with_soa_is_cached() {
+        let cache = DnsCache::new(NonZeroUsize::new(10).unwrap());
+        let resp = negative_response_bytes(8, ResponseCode::NoError, true);
+
+        cache.put_response("nodata.example", 1, &resp, "SKIP").await;
+
+        assert!(cache.get_response("nodata.example", 1, 1).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn test_cache_servfail_and_refused_not_cached_even_with_soa() {
+        let cache = DnsCache::new(NonZeroUsize::new(10).unwrap());
+        for rcode in [ResponseCode::ServFail, ResponseCode::Refused] {
+            let resp = negative_response_bytes(10, rcode, true);
+            cache.put_response("error.example", 1, &resp, "SKIP").await;
+            assert!(
+                cache.get_response("error.example", 1, 1).await.is_none(),
+                "{rcode:?} 即使带 SOA 也不应缓存"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cache_nxdomain_without_soa_not_cached() {
+        let cache = DnsCache::new(NonZeroUsize::new(10).unwrap());
+        let resp = negative_response_bytes(9, ResponseCode::NXDomain, false);
+
+        cache
+            .put_response("missing.example", 1, &resp, "SKIP")
+            .await;
+
+        assert!(cache.get_response("missing.example", 1, 1).await.is_none());
     }
 
     // ========== 非法 DNS 响应不缓存 ==========

@@ -226,6 +226,51 @@ pub fn response_cache_ttl(msg: &Message) -> Option<u64> {
     }
 }
 
+/// 否定缓存（NXDOMAIN / NODATA）的最长寿命：即使 SOA 允许更长也只缓存 60 秒
+const NEGATIVE_CACHE_TTL_CAP_SECS: u64 = 60;
+
+fn has_answer_for_query(msg: &Message) -> bool {
+    match msg.query() {
+        Some(query) => msg
+            .answers()
+            .iter()
+            .any(|rr| rr.record_type() == query.query_type()),
+        None => !msg.answers().is_empty(),
+    }
+}
+
+/// 否定应答寿命按 RFC 2308 §5 取 SOA 的 min(记录 TTL, MINIMUM)，再封顶 60 秒；
+/// 没有 SOA 或算出来为 0 则不缓存
+fn negative_cache_ttl(msg: &Message) -> Option<u64> {
+    let (soa_ttl, minimum) = msg.name_servers().iter().find_map(|rr| match rr.data() {
+        Some(RData::SOA(soa)) => Some((rr.ttl(), soa.minimum())),
+        _ => None,
+    })?;
+    let ttl = u64::from(soa_ttl)
+        .min(u64::from(minimum))
+        .min(NEGATIVE_CACHE_TTL_CAP_SECS);
+    (ttl > 0).then_some(ttl)
+}
+
+/// 应答可写入缓存的寿命：
+/// - NoError 且有对应查询类型的 Answer：正向缓存（Answer 最小 TTL）
+/// - NoError 但没有对应类型的 Answer（NODATA）：否定缓存
+/// - NXDOMAIN：否定缓存
+/// - 其他 RCODE（SERVFAIL / REFUSED 等）：不缓存
+pub fn cache_effective_ttl(msg: &Message) -> Option<u64> {
+    match msg.response_code() {
+        ResponseCode::NoError => {
+            if has_answer_for_query(msg) {
+                response_cache_ttl(msg)
+            } else {
+                negative_cache_ttl(msg)
+            }
+        }
+        ResponseCode::NXDomain => negative_cache_ttl(msg),
+        _ => None,
+    }
+}
+
 pub fn rewrite_dns_id(data: &mut [u8], id: u16) {
     if data.len() >= 2 {
         data[0] = (id >> 8) as u8;
@@ -516,6 +561,95 @@ mod tests {
     fn test_response_cache_ttl_no_answers() {
         let msg = Message::new();
         assert_eq!(response_cache_ttl(&msg), None);
+    }
+
+    // ========== cache_effective_ttl（否定缓存） ==========
+
+    fn negative_response(
+        rcode: ResponseCode,
+        soa: Option<(u32, u32)>,
+        with_cname_answer: bool,
+    ) -> Message {
+        use hickory_proto::rr::rdata::SOA;
+
+        let mut msg = Message::new();
+        msg.set_response_code(rcode);
+        let name = Name::from_ascii("example.com").unwrap();
+        msg.add_query(Query::query(name.clone(), RecordType::A));
+        if with_cname_answer {
+            msg.add_answer(Record::from_rdata(
+                name.clone(),
+                300,
+                RData::CNAME(hickory_proto::rr::rdata::CNAME(
+                    Name::from_ascii("alias.example.com").unwrap(),
+                )),
+            ));
+        }
+        if let Some((ttl, minimum)) = soa {
+            msg.add_name_server(Record::from_rdata(
+                name,
+                ttl,
+                RData::SOA(SOA::new(
+                    Name::from_ascii("ns.example.com").unwrap(),
+                    Name::from_ascii("admin.example.com").unwrap(),
+                    1,
+                    7200,
+                    3600,
+                    86400,
+                    minimum,
+                )),
+            ));
+        }
+        msg
+    }
+
+    #[test]
+    fn test_negative_ttl_uses_soa_minimum() {
+        let msg = negative_response(ResponseCode::NXDomain, Some((300, 30)), false);
+        assert_eq!(cache_effective_ttl(&msg), Some(30));
+    }
+
+    #[test]
+    fn test_negative_ttl_uses_smaller_soa_record_ttl() {
+        let msg = negative_response(ResponseCode::NXDomain, Some((20, 300)), false);
+        assert_eq!(cache_effective_ttl(&msg), Some(20));
+    }
+
+    #[test]
+    fn test_negative_ttl_capped_at_60s() {
+        let msg = negative_response(ResponseCode::NXDomain, Some((3600, 600)), false);
+        assert_eq!(cache_effective_ttl(&msg), Some(60));
+    }
+
+    #[test]
+    fn test_nodata_is_negative_cached() {
+        let msg = negative_response(ResponseCode::NoError, Some((300, 45)), false);
+        assert_eq!(cache_effective_ttl(&msg), Some(45));
+    }
+
+    #[test]
+    fn test_nodata_with_cname_answer_is_negative_cached() {
+        // Answer 里只有 CNAME、没有所问类型的 A：仍是 NODATA，按 SOA 封顶
+        let msg = negative_response(ResponseCode::NoError, Some((300, 45)), true);
+        assert_eq!(cache_effective_ttl(&msg), Some(45));
+    }
+
+    #[test]
+    fn test_negative_without_soa_not_cached() {
+        let msg = negative_response(ResponseCode::NXDomain, None, false);
+        assert_eq!(cache_effective_ttl(&msg), None);
+    }
+
+    #[test]
+    fn test_negative_with_zero_soa_not_cached() {
+        let msg = negative_response(ResponseCode::NXDomain, Some((300, 0)), false);
+        assert_eq!(cache_effective_ttl(&msg), None);
+    }
+
+    #[test]
+    fn test_servfail_not_cached() {
+        let msg = negative_response(ResponseCode::ServFail, Some((300, 30)), false);
+        assert_eq!(cache_effective_ttl(&msg), None);
     }
 
     // ========== rewrite_dns_id ==========
