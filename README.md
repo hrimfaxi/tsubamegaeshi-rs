@@ -376,7 +376,8 @@ ipv4_only_domains = ["example.com"]
 - 按域名**子串**匹配（注意：是 `contains`，不是后缀匹配——`google` 也能命中 `notgoogle.com`），规则不区分大小写
 - 每个分组对应一张 nft 表，表名为 `tsubamegaeshi_<分组名>`；表内含 `spam_ips`（IPv4）和 `spam_ips6`（IPv6）两个 set
 - nft set 使用 1 小时超时 + `timeout,dynamic` 标志，IP 到期自动清理；表和 set 在启动时幂等创建
-- 并发 nft 调用受信号量限制（最多 4 个），在独立线程中执行，不阻塞主循环
+- 并发 nft 调用受信号量限制（最多 4 个），在独立线程中执行；单次 nft 调用 5 秒超时、等信号量最多 2 秒超时，超时则跳过本次打标
+- 应答先发给客户端再执行打标，nft 卡住不会拖住 DNS 响应
 - 分组名只允许 ASCII 字母、数字、`_` 和 `-`
 
 ### 并发与超时

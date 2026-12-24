@@ -27,7 +27,10 @@ use crate::dns_utils::{
 };
 use crate::domain_utils::{DomainList, canonical_domain};
 use crate::gfwlist::BloomDomainChecker;
-use crate::mark_sites::{CommandNftManager, MarkGroup, MarkSites, NFT_SEM};
+use crate::mark_sites::{
+    CommandNftManager, MarkGroup, MarkSites, NFT_COMMAND_TIMEOUT, NFT_SEM, NFT_SEM_ACQUIRE_TIMEOUT,
+    acquire_nft_permit,
+};
 use crate::pollution::{PollutionChecker, PollutionResult, extract_answer_ips};
 use crate::task_guard::TaskGuard;
 
@@ -636,15 +639,20 @@ impl DnsServer {
             }
         }
 
-        let Ok(permit) = NFT_SEM.acquire().await else {
-            warn!("[mark_sites] failed to acquire nft semaphore");
+        let Some(permit) = acquire_nft_permit(&NFT_SEM, NFT_SEM_ACQUIRE_TIMEOUT).await else {
+            warn!("[mark_sites] nft semaphore busy, skip marking");
             return;
         };
 
         self.task_guard.spawn_blocking(move || {
             let _permit = permit;
+            let deadline = Instant::now() + NFT_COMMAND_TIMEOUT;
             for (table, ip) in entries {
-                if let Err(e) = CommandNftManager.add_ip_to_group(&table, ip) {
+                if Instant::now() >= deadline {
+                    warn!("[mark_sites] nft marking budget exhausted, skipping remaining entries");
+                    break;
+                }
+                if let Err(e) = CommandNftManager.add_ip_to_group(&table, ip, deadline) {
                     error!(
                         "[mark_sites] Failed to add {} to table {}: {}",
                         ip, table, e
@@ -763,8 +771,6 @@ impl DnsServer {
 
         let _ = self.socket.send_to(&resp, ctx.src).await;
 
-        self.apply_mark_sites(&resp, ctx.clean_domain).await;
-
         self.cache_response(
             ctx.clean_domain,
             ctx.kind.cache_qtype(),
@@ -772,6 +778,8 @@ impl DnsServer {
             ctx.kind.cache_skip_tag(),
         )
         .await;
+
+        self.apply_mark_sites(&resp, ctx.clean_domain).await;
 
         resp
     }
@@ -791,11 +799,11 @@ impl DnsServer {
 
         debug_print_first_ip(&resp, tag, ctx.clean_domain, upstreams);
 
-        // 只有 NoError 的响应才缓存和打标
-        self.cache_and_mark_if_ok(&resp, ctx.clean_domain, ctx.kind.cache_qtype())
-            .await;
-
         let _ = self.socket.send_to(&resp, ctx.src).await;
+
+        self.cache_if_ok(&resp, ctx.clean_domain, ctx.kind.cache_qtype())
+            .await;
+        self.apply_mark_sites(&resp, ctx.clean_domain).await;
 
         resp
     }
@@ -1103,16 +1111,6 @@ impl DnsServer {
 
         let (final_resp, chosen_tag, chosen_upstream) = if use_domestic {
             let resp = domestic_resp.expect("domestic_resp must be Some when use_domestic is true");
-            // 复用已解析的 Message 做缓存和打标，避免重复解析
-            if let Ok(msg) = Message::from_vec(&resp) {
-                self.cache_and_mark_if_ok_msg(
-                    &msg,
-                    &resp,
-                    ctx.clean_domain,
-                    ctx.kind.cache_qtype(),
-                )
-                .await;
-            }
             (resp, ctx.kind.domestic_tag(), &self.domestic_upstream)
         } else {
             let resp = self
@@ -1124,14 +1122,15 @@ impl DnsServer {
                     ctx.clean_domain,
                 )
                 .await;
-            self.cache_and_mark_if_ok(&resp, ctx.clean_domain, ctx.kind.cache_qtype())
-                .await;
             (resp, ctx.kind.foreign_tag(), &self.foreign_upstream)
         };
 
         debug_print_first_ip(&final_resp, chosen_tag, ctx.clean_domain, chosen_upstream);
 
         let _ = self.socket.send_to(&final_resp, ctx.src).await;
+        self.cache_if_ok(&final_resp, ctx.clean_domain, ctx.kind.cache_qtype())
+            .await;
+        self.apply_mark_sites(&final_resp, ctx.clean_domain).await;
         final_resp
     }
 
@@ -1455,29 +1454,24 @@ impl DnsServer {
         true
     }
 
-    /// 如果响应成功，则写入缓存并执行 mark_sites
-    async fn cache_and_mark_if_ok(&self, resp: &[u8], domain: &str, qtype: u16) {
+    /// 响应可缓存时写入缓存（正向与否定都走 `cache_effective_ttl`）
+    async fn cache_if_ok(&self, resp: &[u8], domain: &str, qtype: u16) {
         if let Ok(msg) = Message::from_vec(resp) {
-            self.cache_and_mark_if_ok_msg(&msg, resp, domain, qtype)
-                .await;
+            self.cache_if_ok_msg(&msg, resp, domain, qtype).await;
         }
     }
 
-    /// 同 cache_and_mark_if_ok，但接受已解析的 Message 避免重复解析
-    async fn cache_and_mark_if_ok_msg(&self, msg: &Message, resp: &[u8], domain: &str, qtype: u16) {
+    /// 同上，但接受已解析的 Message 避免重复解析
+    async fn cache_if_ok_msg(&self, msg: &Message, resp: &[u8], domain: &str, qtype: u16) {
         let rcode = msg.response_code();
         if rcode != ResponseCode::NoError && rcode != ResponseCode::NXDomain {
             return;
         }
 
-        let ips = extract_answer_ips(resp).ok();
         if let Some(cache) = &self.cache
             && let Some(ttl) = cache_effective_ttl(msg)
         {
             cache.put_with_ttl(domain, qtype, resp, ttl).await;
-        }
-        if rcode == ResponseCode::NoError {
-            self.apply_mark_sites_inner(resp, domain, ips).await;
         }
     }
 }
@@ -1969,7 +1963,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_cache_and_mark_if_ok_msg_caches_nxdomain() {
+    async fn test_cache_if_ok_msg_caches_nxdomain() {
         use hickory_proto::rr::rdata::SOA;
 
         let cache = DnsCache::new(std::num::NonZeroUsize::new(16).unwrap());
@@ -2003,9 +1997,7 @@ mod tests {
         ));
         let resp = msg.to_vec().unwrap();
 
-        server
-            .cache_and_mark_if_ok_msg(&msg, &resp, "nx.example", 1)
-            .await;
+        server.cache_if_ok_msg(&msg, &resp, "nx.example", 1).await;
 
         assert!(
             server
@@ -2023,7 +2015,7 @@ mod tests {
         servfail.set_response_code(ResponseCode::ServFail);
         let servfail_resp = servfail.to_vec().unwrap();
         server
-            .cache_and_mark_if_ok_msg(&servfail, &servfail_resp, "err.example", 1)
+            .cache_if_ok_msg(&servfail, &servfail_resp, "err.example", 1)
             .await;
         assert!(
             server
@@ -2089,6 +2081,64 @@ mod tests {
             after_first,
             "第二次查询应命中否定缓存，不再打上游"
         );
+    }
+
+    /// nft 打标卡住（信号量耗尽）时，客户端必须已经拿到应答，不能被拖住
+    #[tokio::test]
+    async fn test_response_is_sent_before_nft_semaphore_wait() {
+        use crate::mark_sites::MarkRule;
+
+        let upstream = spawn_mock_upstream(ok_packet(), Duration::ZERO).await;
+        let mut server = test_server(false, upstream, None, None, None).await;
+        {
+            let s = Arc::get_mut(&mut server).unwrap();
+            s.timeout = Duration::from_secs(1);
+            s.mark_sites = Some(MarkSites {
+                groups: vec![MarkGroup {
+                    nft_table: "tsubamegaeshi_test".to_string(),
+                    rules: vec![MarkRule {
+                        pattern: "example.com".to_string(),
+                    }],
+                }],
+            });
+        }
+
+        // 占满 4 个 nft 信号量名额，模拟 nft 卡住
+        let mut permits = Vec::new();
+        for _ in 0..4 {
+            permits.push(
+                tokio::time::timeout(Duration::from_secs(1), NFT_SEM.acquire())
+                    .await
+                    .expect("测试不应与其他 nft 使用者竞争")
+                    .unwrap(),
+            );
+        }
+
+        let mut query = Message::new();
+        query.set_id(0x5555);
+        query.add_query(Query::query(
+            Name::from_ascii("example.com").unwrap(),
+            RecordType::A,
+        ));
+        let request = query.to_vec().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = client.local_addr().unwrap();
+        let task = tokio::spawn({
+            let server = Arc::clone(&server);
+            async move { server.handle_request(request, src).await }
+        });
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_millis(500), client.recv_from(&mut buf))
+            .await
+            .expect("nft 信号量被占满时，应答仍应立即发出")
+            .unwrap();
+        let resp = Message::from_vec(&buf[..len]).unwrap();
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+
+        task.abort();
+        drop(permits);
     }
 
     // ========== parse_hosts ==========

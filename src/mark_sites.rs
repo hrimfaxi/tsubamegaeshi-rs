@@ -1,13 +1,65 @@
 use crate::domain_utils::canonical_domain;
-use std::io;
+use std::io::{self, Read};
 use std::net::IpAddr;
-use std::process::Command;
-use tokio::sync::Semaphore;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tracing::debug;
 
 pub static NFT_SEM: Semaphore = Semaphore::const_new(4);
 
+/// nft CLI 调用预算：nft 走 netlink，内核/防火墙争锁时可能长时间阻塞。
+/// 一次响应要写多个 IP/表时共用这一个预算，避免总耗时随条目数放大
+pub const NFT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 等 nft 并发许可的超时：打标是尽力而为，不应当拖住 DNS 响应
+pub const NFT_SEM_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub const NFT_TABLE_PREFIX: &str = "tsubamegaeshi_";
+
+/// 获取 nft 信号量许可，超时返回 None
+pub async fn acquire_nft_permit<'a>(
+    sem: &'a Semaphore,
+    timeout: Duration,
+) -> Option<SemaphorePermit<'a>> {
+    tokio::time::timeout(timeout, sem.acquire())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// 执行 nft 命令并在超时后杀掉子进程；只捕获 stderr（调用方只需要它）
+fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let mut stderr = Vec::new();
+            if let Some(mut pipe) = child.stderr.take() {
+                pipe.read_to_end(&mut stderr)?;
+            }
+            return Ok(Output {
+                status,
+                stdout: Vec::new(),
+                stderr,
+            });
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("nft command timed out after {timeout:?}"),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
 
 pub struct CommandNftManager;
 
@@ -29,7 +81,13 @@ impl CommandNftManager {
         Ok(())
     }
 
-    pub fn add_ip_to_group(&self, table: &str, addr: IpAddr) -> io::Result<()> {
+    pub fn add_ip_to_group(&self, table: &str, addr: IpAddr, deadline: Instant) -> io::Result<()> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::TimedOut, "nft marking budget exhausted")
+            })?;
+
         let set_name = match addr {
             IpAddr::V4(_) => "spam_ips",
             IpAddr::V6(_) => "spam_ips6",
@@ -37,9 +95,9 @@ impl CommandNftManager {
 
         let elem = format!("{{ {} }}", addr);
 
-        let output = Command::new("/usr/sbin/nft")
-            .args(["add", "element", "inet", table, set_name, &elem])
-            .output()?;
+        let mut cmd = Command::new("/usr/sbin/nft");
+        cmd.args(["add", "element", "inet", table, set_name, &elem]);
+        let output = output_with_timeout(&mut cmd, remaining)?;
 
         if output.status.success() {
             debug!("[mark_sites] Added {addr} to {table}/{set_name}");
@@ -71,7 +129,9 @@ fn is_already_exists(stderr: &str) -> bool {
 }
 
 fn run_nft_ignore_existing(args: &[&str]) -> io::Result<()> {
-    let output = Command::new("/usr/sbin/nft").args(args).output()?;
+    let mut cmd = Command::new("/usr/sbin/nft");
+    cmd.args(args);
+    let output = output_with_timeout(&mut cmd, NFT_COMMAND_TIMEOUT)?;
 
     if output.status.success() {
         return Ok(());
@@ -138,6 +198,57 @@ mod tests {
             })
             .collect();
         MarkSites { groups }
+    }
+
+    // ========== nft 子进程超时 / 信号量超时 ==========
+
+    #[test]
+    fn test_output_with_timeout_captures_status_and_stderr() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "echo oops >&2; exit 3"]);
+        let output = output_with_timeout(&mut cmd, Duration::from_secs(2)).unwrap();
+        assert!(!output.status.success());
+        assert_eq!(output.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("oops"));
+    }
+
+    #[test]
+    fn test_output_with_timeout_kills_hung_command() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "exec sleep 30"]);
+        let started = Instant::now();
+        let err = output_with_timeout(&mut cmd, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "超时后应立刻杀掉子进程返回"
+        );
+    }
+
+    #[test]
+    fn test_add_ip_to_group_past_deadline_returns_timeout() {
+        let deadline = Instant::now() - Duration::from_millis(1);
+        let err = CommandNftManager
+            .add_ip_to_group("tsubamegaeshi_test", "1.2.3.4".parse().unwrap(), deadline)
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn test_acquire_nft_permit_times_out_when_exhausted() {
+        let sem = Semaphore::new(1);
+        let held = acquire_nft_permit(&sem, Duration::from_millis(50)).await;
+        assert!(held.is_some());
+
+        let denied = acquire_nft_permit(&sem, Duration::from_millis(50)).await;
+        assert!(denied.is_none(), "许可耗尽时应在超时后放弃");
+
+        drop(held);
+        assert!(
+            acquire_nft_permit(&sem, Duration::from_millis(50))
+                .await
+                .is_some()
+        );
     }
 
     // ========== is_already_exists ==========
