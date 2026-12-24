@@ -89,6 +89,10 @@ pub struct DnsServer {
 /// 代价：每个 in-flight 请求在等上游时持有 8 KB，1024 并发约 8 MB。
 const RECV_BUF_SIZE: usize = 8192;
 
+/// `recv_from` 持续报错时的退避，避免 socket 进入持久错误态后忙循环打满 CPU、
+/// 每秒写数千行日志
+const RECV_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
 async fn bind_ephemeral_udp_for(upstream: &SocketAddr) -> std::io::Result<UdpSocket> {
     match upstream {
         SocketAddr::V4(_) => UdpSocket::bind("0.0.0.0:0").await,
@@ -1164,6 +1168,7 @@ impl DnsServer {
 
                 Err(e) => {
                     error!("recv_from error: {}", e);
+                    sleep(RECV_ERROR_BACKOFF).await;
                     continue;
                 }
             };
