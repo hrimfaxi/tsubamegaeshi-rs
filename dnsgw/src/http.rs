@@ -11,9 +11,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use serde::Deserialize;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 
@@ -153,14 +154,38 @@ fn log_startup(settings: &Settings) {
     }
 }
 
+/// 优雅退出宽限：读请求体 + 上游查询的完整预算，再留 5 秒收尾
+fn graceful_shutdown_timeout(settings: &Settings) -> Duration {
+    settings.body_read_timeout + settings.upstream.timeout + Duration::from_secs(5)
+}
+
 async fn serve_plaintext(settings: Settings, app: Arc<App>) -> anyhow::Result<()> {
     let listener = TcpListener::bind(settings.listen).await?;
-    axum::serve(
+    let grace = graceful_shutdown_timeout(&settings);
+    let signalled = Arc::new(tokio::sync::Notify::new());
+    let notify_signal = Arc::clone(&signalled);
+    let serve = axum::serve(
         listener,
         router_with(app).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await?;
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        notify_signal.notify_one();
+    })
+    .into_future();
+    tokio::pin!(serve);
+    tokio::select! {
+        result = &mut serve => result?,
+        _ = async {
+            signalled.notified().await;
+            tokio::time::sleep(grace).await;
+        } => {
+            tracing::warn!(
+                grace_ms = grace.as_millis() as u64,
+                "优雅退出超时，强制关闭剩余连接"
+            );
+        }
+    }
 
     tracing::info!("dnsgw 已退出");
     Ok(())
@@ -178,7 +203,8 @@ async fn serve_tls(
     listener.set_nonblocking(true)?;
 
     let handle = axum_server::Handle::new();
-    tokio::spawn(serve_signals(handle.clone(), config.clone(), tls));
+    let grace = graceful_shutdown_timeout(&settings);
+    tokio::spawn(serve_signals(handle.clone(), config.clone(), tls, grace));
 
     // TCP_NODELAY：hyper 会把响应头与正文分两次写，小应答在 Nagle + 延迟 ACK
     // 下会多等接近一个 RTT（实测 DoH 中位 7.75ms vs DoT 3.92ms，差的就是这一下）
@@ -226,6 +252,7 @@ async fn serve_signals(
     handle: axum_server::Handle,
     config: axum_server::tls_rustls::RustlsConfig,
     tls: crate::config::TlsFiles,
+    grace: Duration,
 ) {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -257,8 +284,11 @@ async fn serve_signals(
         }
     }
 
-    tracing::info!("开始优雅退出，等待在途请求完成");
-    handle.graceful_shutdown(Some(std::time::Duration::from_secs(10)));
+    tracing::info!(
+        grace_ms = grace.as_millis() as u64,
+        "开始优雅退出，等待在途请求完成"
+    );
+    handle.graceful_shutdown(Some(grace));
 }
 
 /// 信号流不可用时永久挂起，不影响其它分支
@@ -894,6 +924,17 @@ mod tests {
             })
             .collect();
         Ok((status, headers, raw[split + 4..].to_vec(), negotiated))
+    }
+
+    #[test]
+    fn graceful_timeout_covers_body_and_upstream_budget() {
+        let s = settings("127.0.0.1:5353".parse().unwrap());
+        let grace = graceful_shutdown_timeout(&s);
+        assert!(grace > s.body_read_timeout + s.upstream.timeout);
+        assert_eq!(
+            grace,
+            s.body_read_timeout + s.upstream.timeout + Duration::from_secs(5)
+        );
     }
 
     #[tokio::test]
