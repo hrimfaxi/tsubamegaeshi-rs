@@ -180,7 +180,7 @@ flowchart TD
     P -->|"是"| MQ{"只有一个 Question？"}
     MQ -->|"否"| SF1["返回 SERVFAIL"]
     MQ -->|"是"| T{"查询类型"}
-    T -->|"MX / TXT / PTR 等"| NONA["直接转发国内上游"]
+    T -->|"MX / TXT / PTR 等"| NONA["按静态规则选上游（默认国内）<br/>不缓存、不做污染检测"]
     T -->|"A / AAAA / HTTPS"| V6{"AAAA 且已禁用？"}
     V6 -->|"是"| ND1["返回 NODATA"]
     V6 -->|"否"| H{"命中 hosts？"}
@@ -204,6 +204,9 @@ flowchart TD
     class DROP,SF1,ND1,HR,ADR,CR terminal;
     class NONA,SUP,DUP,FUP,DEF route;
 ```
+
+> [!NOTE]
+> **MX / TXT / CNAME / SRV / PTR 等非地址类查询**不走 hosts、AdBlock、缓存、GeoIP 与污染检测路径，也不触发 nft 打标。它们只按静态域名规则选择上游，顺序与 A 类查询一致：`special_suffixes` → `force_domestic` → `force_foreign` → GFWList，全部未命中时默认转发国内上游。命中 GFWList 或强制国外时直接走国外上游，同样不做污染检测。
 
 ### 默认路径：先查国内，再按类型评估
 

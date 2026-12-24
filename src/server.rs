@@ -869,6 +869,38 @@ impl DnsServer {
         None
     }
 
+    /// 非地址类查询（TXT/MX/CNAME/SRV/PTR 等）按静态域名规则选上游，
+    /// 默认走国内；不做缓存、污染检测与打标（返回值不是地址记录）
+    fn non_address_upstreams(&self, domain: &str) -> (&[SocketAddr], &'static str) {
+        if let (Some(suffixes), Some(upstreams)) = (&self.special_suffixes, &self.special_upstream)
+            && suffixes.contains(domain)
+        {
+            return (upstreams.as_slice(), "NON-A-SPECIAL");
+        }
+        if self
+            .force_domestic
+            .as_ref()
+            .is_some_and(|list| list.contains(domain))
+        {
+            return (self.domestic_upstream.as_slice(), "NON-A-DOMESTIC");
+        }
+        if self
+            .force_foreign
+            .as_ref()
+            .is_some_and(|list| list.contains(domain))
+        {
+            return (self.foreign_upstream.as_slice(), "NON-A-FOREIGN");
+        }
+        if self
+            .gfw_checker
+            .as_ref()
+            .is_some_and(|gfw| gfw.check(domain))
+        {
+            return (self.foreign_upstream.as_slice(), "NON-A-GFW");
+        }
+        (self.domestic_upstream.as_slice(), "NON-A-DOMESTIC")
+    }
+
     /// A/AAAA 共用：解析国内应答、取出首个该类型地址，交给 `decide_domestic_address`
     fn should_use_domestic_address_response(
         &self,
@@ -1266,10 +1298,14 @@ impl DnsServer {
             }
 
             _ => {
-                debug!("[NON-A] {} type={:?} -> domestic", clean_domain, qtype);
+                let (upstreams, tag) = self.non_address_upstreams(&clean_domain);
+                debug!(
+                    "[{}] {} type={:?} -> {:?}",
+                    tag, clean_domain, qtype, upstreams
+                );
 
                 let _ = self
-                    .forward_to_upstream(&request, &query_msg, &self.domestic_upstream, &src)
+                    .forward_to_upstream(&request, &query_msg, upstreams, &src)
                     .await;
                 None
             }
@@ -1843,6 +1879,90 @@ mod tests {
             !is_ipv4_only(AddressQueryKind::Https, "notexample.com", &list),
             "badexample.com 不能被 example.com 误伤"
         );
+    }
+
+    // ========== 非地址类查询的分流 ==========
+
+    /// 原样回包并把 QR 置位的 UDP 上游（任何 qtype 都能被 classify_answer 接受）
+    async fn spawn_echo_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut buf = [0u8; RECV_BUF_SIZE];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                if len < 12 {
+                    continue;
+                }
+                let mut resp = buf[..len].to_vec();
+                resp[2] |= 0x80;
+                let _ = socket.send_to(&resp, peer).await;
+            }
+        });
+        (addr, hits)
+    }
+
+    async fn send_non_address_query(server: &DnsServer, name: &str, qtype: RecordType) -> Message {
+        let mut query = Message::new();
+        query.set_id(0x4321);
+        query.set_recursion_desired(true);
+        query.add_query(Query::query(Name::from_ascii(name).unwrap(), qtype));
+        let request = query.to_vec().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = client.local_addr().unwrap();
+        server.handle_request(request, src).await;
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+            .await
+            .expect("非地址查询必须收到应答")
+            .unwrap();
+        Message::from_vec(&buf[..len]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_non_address_queries_follow_static_rules() {
+        let (domestic, domestic_hits) = spawn_echo_upstream().await;
+        let (foreign, foreign_hits) = spawn_echo_upstream().await;
+        let (special, special_hits) = spawn_echo_upstream().await;
+
+        let mut server = test_server(false, domestic, None, None, None).await;
+        {
+            let s = Arc::get_mut(&mut server).unwrap();
+            s.domestic_upstream = vec![domestic];
+            s.foreign_upstream = vec![foreign];
+            s.special_upstream = Some(vec![special]);
+            s.special_suffixes = DomainList::new(["special.example".to_string()]);
+            s.force_domestic = DomainList::new(["domestic.example".to_string()]);
+            s.force_foreign = DomainList::new(["foreign.example".to_string()]);
+            s.gfw_checker =
+                Some(BloomDomainChecker::new(&["gfw.example".to_string()], 0.001).unwrap());
+        }
+
+        for (name, expected_hits) in [
+            ("special.example", (0, 0, 1)),
+            ("domestic.example", (1, 0, 0)),
+            ("foreign.example", (0, 1, 0)),
+            ("gfw.example", (0, 1, 0)),
+            ("plain.example", (1, 0, 0)),
+        ] {
+            let before = (
+                domestic_hits.load(Ordering::SeqCst),
+                foreign_hits.load(Ordering::SeqCst),
+                special_hits.load(Ordering::SeqCst),
+            );
+            let resp = send_non_address_query(&server, name, RecordType::TXT).await;
+            assert_eq!(resp.response_code(), ResponseCode::NoError, "{name}");
+            let after = (
+                domestic_hits.load(Ordering::SeqCst) - before.0,
+                foreign_hits.load(Ordering::SeqCst) - before.1,
+                special_hits.load(Ordering::SeqCst) - before.2,
+            );
+            assert_eq!(after, expected_hits, "{name} 走向了错误的上游");
+        }
     }
 
     // ========== parse_hosts ==========
