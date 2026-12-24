@@ -33,6 +33,15 @@ impl AdblockDecoder {
             if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
                 continue;
             }
+            // ABP cosmetic 规则（`##`、`#?#`、`#@#`、`#$#` 等）只作用于页面元素，
+            // 不代表封禁整个域名。单 `#` 留给行内注释
+            if line.contains("##")
+                || line.contains("#?")
+                || line.contains("#@")
+                || line.contains("#$")
+            {
+                continue;
+            }
 
             // 处理 ||domain^ 形式
             if let Some(rest) = line.strip_prefix("||") {
@@ -236,6 +245,31 @@ mod tests {
         let decoder = AdblockDecoder::new(&path_str);
         let domains = decoder.extract_domains().unwrap();
         assert!(!domains.contains(&"plain-domain.com".to_string()));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_extract_skips_cosmetic_rules() {
+        let (path, path_str) = temp_rules_file(
+            "example.com##.ad-banner\n\
+             .hidden.example.com##div\n\
+             ||pipe.example.com##.x\n\
+             example.com#?#div:-abp-has(.ad)\n\
+             example.com#@#.ad\n\
+             example.com#$#console.log('x')\n\
+             inline.example.com # comment\n\
+             allowed.example.com\n",
+        );
+        let decoder = AdblockDecoder::new(&path_str);
+        let mut domains = decoder.extract_domains().unwrap();
+        domains.sort();
+        assert_eq!(
+            domains,
+            vec![
+                "allowed.example.com".to_string(),
+                "inline.example.com".to_string()
+            ]
+        );
         fs::remove_file(path).unwrap();
     }
 
