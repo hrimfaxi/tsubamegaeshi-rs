@@ -83,7 +83,8 @@ pub async fn serve(settings: Settings) -> anyhow::Result<()> {
     };
 
     let shutdown = Arc::new(tokio::sync::Notify::new());
-    let app = assemble(
+    let grace = graceful_shutdown_timeout(&settings);
+    let (app, dot_task) = assemble(
         &settings,
         config.clone(),
         dot_listener,
@@ -91,15 +92,28 @@ pub async fn serve(settings: Settings) -> anyhow::Result<()> {
     );
 
     let result = match (settings.tls.clone(), config) {
-        (Some(tls), Some(config)) => serve_tls(settings, tls, app, config).await,
-        _ => serve_plaintext(settings, app).await,
+        (Some(tls), Some(config)) => {
+            serve_tls(settings, tls, app, config, grace, Arc::clone(&shutdown)).await
+        }
+        _ => serve_plaintext(settings, app, Arc::clone(&shutdown)).await,
     };
-    // 通知 DoT 停止接受新连接（在途连接随进程退出结束）。
+    // 通知 DoT 停止接受新连接并等待在途连接收尾。信号处理器里已提前通知过一次
+    //（让 DoH 与 DoT 并行 drain），这里再发一次作为兜底。
     // 用 notify_one 而不是 notify_waiters：DoT 循环在「等连接」与「退避」之间
     // 换的是两个不同的 future，通知若落在两者之间，notify_waiters 会直接丢掉，
     // DoT 就会继续接受连接。notify_one 把许可存下来，下一次等待立刻返回。
     // 这里只有一个消费者（dot::serve），所以存一个许可正好。
     shutdown.notify_one();
+    if let Some(dot_task) = dot_task {
+        match tokio::time::timeout(grace, dot_task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!("DoT 任务异常退出: {error}"),
+            Err(_) => tracing::warn!(
+                grace_ms = grace.as_millis() as u64,
+                "DoT 优雅退出超时，强制关闭剩余连接"
+            ),
+        }
+    }
     result
 }
 
@@ -112,20 +126,20 @@ pub(crate) fn assemble(
     config: Option<axum_server::tls_rustls::RustlsConfig>,
     dot_listener: Option<TcpListener>,
     shutdown: Arc<tokio::sync::Notify>,
-) -> Arc<App> {
+) -> (Arc<App>, Option<tokio::task::JoinHandle<()>>) {
     let app = Arc::new(App::new(settings));
 
-    if let Some(listener) = dot_listener {
+    let dot_task = dot_listener.map(|listener| {
         let config = config.expect("validate() 保证 dot.listen 只在启用 TLS 时存在");
         let dot_app = Arc::clone(&app);
         tokio::spawn(async move {
             if let Err(error) = crate::dot::serve(listener, config, dot_app, shutdown).await {
                 tracing::error!("DoT 监听退出: {error}");
             }
-        });
-    }
+        })
+    });
 
-    app
+    (app, dot_task)
 }
 
 fn log_startup(settings: &Settings) {
@@ -159,7 +173,11 @@ fn graceful_shutdown_timeout(settings: &Settings) -> Duration {
     settings.body_read_timeout + settings.upstream.timeout + Duration::from_secs(5)
 }
 
-async fn serve_plaintext(settings: Settings, app: Arc<App>) -> anyhow::Result<()> {
+async fn serve_plaintext(
+    settings: Settings,
+    app: Arc<App>,
+    dot_shutdown: Arc<tokio::sync::Notify>,
+) -> anyhow::Result<()> {
     let listener = TcpListener::bind(settings.listen).await?;
     let grace = graceful_shutdown_timeout(&settings);
     let signalled = Arc::new(tokio::sync::Notify::new());
@@ -170,6 +188,7 @@ async fn serve_plaintext(settings: Settings, app: Arc<App>) -> anyhow::Result<()
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        dot_shutdown.notify_one();
         notify_signal.notify_one();
     })
     .into_future();
@@ -197,14 +216,21 @@ async fn serve_tls(
     tls: crate::config::TlsFiles,
     app: Arc<App>,
     config: axum_server::tls_rustls::RustlsConfig,
+    grace: Duration,
+    dot_shutdown: Arc<tokio::sync::Notify>,
 ) -> anyhow::Result<()> {
     // 先绑再建服务：端口占用能在启动阶段直接报出来
     let listener = std::net::TcpListener::bind(settings.listen)?;
     listener.set_nonblocking(true)?;
 
     let handle = axum_server::Handle::new();
-    let grace = graceful_shutdown_timeout(&settings);
-    tokio::spawn(serve_signals(handle.clone(), config.clone(), tls, grace));
+    tokio::spawn(serve_signals(
+        handle.clone(),
+        config.clone(),
+        tls,
+        grace,
+        dot_shutdown,
+    ));
 
     // TCP_NODELAY：hyper 会把响应头与正文分两次写，小应答在 Nagle + 延迟 ACK
     // 下会多等接近一个 RTT（实测 DoH 中位 7.75ms vs DoT 3.92ms，差的就是这一下）
@@ -253,6 +279,7 @@ async fn serve_signals(
     config: axum_server::tls_rustls::RustlsConfig,
     tls: crate::config::TlsFiles,
     grace: Duration,
+    dot_shutdown: Arc<tokio::sync::Notify>,
 ) {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -288,6 +315,7 @@ async fn serve_signals(
         grace_ms = grace.as_millis() as u64,
         "开始优雅退出，等待在途请求完成"
     );
+    dot_shutdown.notify_one();
     handle.graceful_shutdown(Some(grace));
 }
 

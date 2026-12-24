@@ -41,6 +41,7 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     // 连接数上限复用 max_inflight：空闲连接也占 fd 与内存
     let connections = Arc::new(Semaphore::new(app.max_inflight()));
+    let mut connection_tasks = tokio::task::JoinSet::new();
     tracing::info!(
         listen = %listener.local_addr()?,
         max_connections = app.max_inflight(),
@@ -48,6 +49,12 @@ pub async fn serve(
     );
 
     loop {
+        while let Some(result) = connection_tasks.try_join_next() {
+            if let Err(error) = result {
+                tracing::debug!("DoT 连接任务异常结束: {error}");
+            }
+        }
+
         let (stream, peer) = tokio::select! {
             _ = shutdown.notified() => break,
             accepted = listener.accept() => match accepted {
@@ -82,7 +89,7 @@ pub async fn serve(
         // 每连接派生 DoT 专用 TLS 配置：共用证书、清空 ALPN（原因见 dot_server_config）
         let acceptor = TlsAcceptor::from(dot_server_config(config.get_inner()));
         let app = Arc::clone(&app);
-        tokio::spawn(async move {
+        connection_tasks.spawn(async move {
             let _permit = permit;
             match timeout(IDLE_TIMEOUT, acceptor.accept(stream)).await {
                 Ok(Ok(tls)) => handle_connection(tls, app, peer).await,
@@ -92,6 +99,12 @@ pub async fn serve(
         });
     }
 
+    tracing::info!("DoT 停止接受新连接，等待在途连接完成");
+    while let Some(result) = connection_tasks.join_next().await {
+        if let Err(error) = result {
+            tracing::debug!("DoT 连接任务异常结束: {error}");
+        }
+    }
     tracing::info!("DoT 已退出");
     Ok(())
 }
@@ -531,6 +544,64 @@ mod tests {
         );
     }
 
+    /// 关闭时必须在途连接处理完（或客户端断开）才退出，不能立刻把连接丢掉
+    #[tokio::test]
+    async fn shutdown_waits_for_in_flight_connection() {
+        let (upstream, _hits, first_seen) = silent_counting_upstream().await;
+        let mut config = settings(upstream);
+        config.upstream.timeout = Duration::from_millis(500);
+
+        let (cert_pem, key_pem, ca) = test_pki("localhost");
+        let cert = write_temp_file("dot-drain-cert", "pem", &cert_pem);
+        let key = write_temp_file("dot-drain-key", "pem", &key_pem);
+        let tls_config = crate::http::build_tls_config(&crate::config::TlsFiles {
+            cert_file: cert.clone(),
+            key_file: key.clone(),
+        })
+        .await
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Arc::new(App::new(&config));
+        let shutdown = Arc::new(Notify::new());
+        let mut task = tokio::spawn(serve(listener, tls_config, app, shutdown.clone()));
+
+        let (mut conn, _) = dot_connect(addr, ca.as_ref().to_vec(), Vec::new())
+            .await
+            .unwrap();
+        let request = query_packet("example.com", 9);
+        let query = tokio::spawn(async move {
+            let response = exchange(&mut conn, &request).await;
+            (response, conn)
+        });
+        tokio::time::timeout(Duration::from_secs(5), first_seen.notified())
+            .await
+            .expect("查询应到达上游");
+
+        shutdown.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut task)
+                .await
+                .is_err(),
+            "在途连接还没处理完时 serve 不应返回"
+        );
+
+        let (response, conn) = query.await.unwrap();
+        let response = response.expect("在途查询应收到应答而不是断连");
+        assert_eq!(dns::inspect(&response).unwrap().rcode, Some("SERVFAIL"));
+
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("客户端断开后 serve 应退出")
+            .unwrap()
+            .unwrap();
+
+        std::fs::remove_file(&cert).ok();
+        std::fs::remove_file(&key).ok();
+    }
+
     #[tokio::test]
     async fn upstream_failure_becomes_servfail() {
         let (addr, ca) = start_dot(settings(silent_upstream().await), "dot-servfail").await;
@@ -628,7 +699,7 @@ mod tests {
         let http_addr = http_listener.local_addr().unwrap();
         let dot_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dot_addr = dot_listener.local_addr().unwrap();
-        let app = crate::http::assemble(
+        let (app, _dot_task) = crate::http::assemble(
             &config,
             Some(tls_config),
             Some(dot_listener),
