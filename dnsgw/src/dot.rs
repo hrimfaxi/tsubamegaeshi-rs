@@ -79,7 +79,7 @@ pub async fn serve(
         }
 
         // 每个连接取当前证书：SIGHUP 重载后新连接自动用新证书。
-        // ALPN 只声明 "dot"（RFC 8310 §8.1），不把 DoH 的 h2 / http/1.1 暴露出去
+        // 每连接派生 DoT 专用 TLS 配置：共用证书、清空 ALPN（原因见 dot_server_config）
         let acceptor = TlsAcceptor::from(dot_server_config(config.get_inner()));
         let app = Arc::clone(&app);
         tokio::spawn(async move {
