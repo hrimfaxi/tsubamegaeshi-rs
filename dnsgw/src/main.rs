@@ -69,6 +69,7 @@ async fn main() -> Result<()> {
         None => Config::default(),
     };
     apply_overrides(&mut config, &cli);
+    ensure_cli_tls_overrides_applied(&config, &cli)?;
 
     let settings = config.validate()?;
     init_logging(&settings.log_level);
@@ -200,6 +201,17 @@ fn apply_overrides(config: &mut Config, cli: &Cli) {
     }
 }
 
+/// `--cert` / `--key` 只在 `[tls] enabled = true` 时生效；未启用 TLS 时
+/// 证书字段会被 `validate()` 跳过，直接报错避免参数被静默忽略
+fn ensure_cli_tls_overrides_applied(config: &Config, cli: &Cli) -> Result<()> {
+    if (cli.cert.is_some() || cli.key.is_some()) && !config.tls.enabled {
+        anyhow::bail!(
+            "--cert / --key 需要先在配置中启用 [tls] enabled = true，否则证书参数会被忽略"
+        );
+    }
+    Ok(())
+}
+
 fn init_logging(level: &str) {
     let filter = tracing_subscriber::EnvFilter::new(format!("dnsgw={level},warn"));
     tracing_subscriber::fmt()
@@ -259,6 +271,25 @@ level = "info"
         let mut config: Config = toml::from_str("[server]\nlisten = \"127.0.0.1:9999\"\n").unwrap();
         apply_overrides(&mut config, &cli(&[]));
         assert_eq!(config.validate().unwrap().listen.port(), 9999);
+    }
+
+    #[test]
+    fn cli_cert_and_key_require_tls_enabled() {
+        for flag in ["--cert", "--key"] {
+            let cli = cli(&[flag, "/tmp/test.pem"]);
+
+            let mut disabled = Config::default();
+            apply_overrides(&mut disabled, &cli);
+            let err = ensure_cli_tls_overrides_applied(&disabled, &cli)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("[tls]"), "{flag}: {err}");
+
+            let mut enabled = Config::default();
+            enabled.tls.enabled = true;
+            apply_overrides(&mut enabled, &cli);
+            ensure_cli_tls_overrides_applied(&enabled, &cli).unwrap();
+        }
     }
 
     #[test]
