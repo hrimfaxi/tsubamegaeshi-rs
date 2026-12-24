@@ -50,6 +50,11 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 
+# 注意：这份加固配置不支持 mark_sites。该功能通过 /usr/sbin/nft 操作 nftables，
+# 需要 CAP_NET_ADMIN 和 AF_NETLINK；这里的 bounding set 只有 CAP_NET_BIND_SERVICE，
+# 地址族也不含 AF_NETLINK，nft 会直接失败（程序只记一行 error 后继续运行）。
+# mark_sites 目前仅支持 OpenWrt / procd 部署形态；需要它请改用 OpenWrt 安装方式，
+# 或自行放开上述两项限制并确认 nft 可用。
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 RestrictNamespaces=yes
