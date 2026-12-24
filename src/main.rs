@@ -297,7 +297,7 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::select! {
         _ = server.run() => {},
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown_signal() => {
             info!("Received shutdown signal");
         },
     }
@@ -309,6 +309,30 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// systemd / procd 停止服务发 SIGTERM，终端 Ctrl-C 发 SIGINT，两者都走优雅关闭
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            Err(e) => {
+                error!("Failed to register SIGTERM handler: {}", e);
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// 从文件中逐行加载 IP 集合（取首 token，支持 # 注释）
