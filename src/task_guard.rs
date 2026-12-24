@@ -1,12 +1,17 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
+/// 每 N 次 spawn 才清扫一次已结束句柄，避免饱和时每个请求都 O(n) 扫全表
+const CLEANUP_INTERVAL: usize = 64;
+
 pub struct TaskGuard {
     cancel: CancellationToken,
     handles: Mutex<Vec<JoinHandle<()>>>,
+    spawns_since_cleanup: AtomicUsize,
 }
 
 impl TaskGuard {
@@ -14,11 +19,22 @@ impl TaskGuard {
         Self {
             cancel: CancellationToken::new(),
             handles: Mutex::new(Vec::new()),
+            spawns_since_cleanup: AtomicUsize::new(0),
         }
     }
 
     pub fn child_token(&self) -> CancellationToken {
         self.cancel.child_token()
+    }
+
+    fn track(&self, handle: JoinHandle<()>) {
+        let mut handles = self.handles.lock().expect("bad taskguard lock");
+        let spawns = self.spawns_since_cleanup.fetch_add(1, Ordering::Relaxed) + 1;
+        if spawns >= CLEANUP_INTERVAL {
+            self.spawns_since_cleanup.store(0, Ordering::Relaxed);
+            handles.retain(|h| !h.is_finished());
+        }
+        handles.push(handle);
     }
 
     /// 异步 spawn，guard 不跨 await，完全安全
@@ -27,10 +43,7 @@ impl TaskGuard {
         F: std::future::Future<Output = ()> + Send + 'static,
     {
         let token = self.child_token();
-        let mut handles = self.handles.lock().expect("bad taskguard lock");
-        // 自动清理已结束任务，避免动态 spawn 场景下无限增长
-        handles.retain(|h| !h.is_finished());
-        handles.push(tokio::spawn(build(token)));
+        self.track(tokio::spawn(build(token)));
     }
 
     /// spawn_blocking 包装，统一生命周期管理
@@ -39,10 +52,8 @@ impl TaskGuard {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let mut handles = self.handles.lock().expect("bad taskguard lock");
-        handles.retain(|h| !h.is_finished());
         let inner = tokio::task::spawn_blocking(f);
-        handles.push(tokio::spawn(async move {
+        self.track(tokio::spawn(async move {
             let _ = inner.await;
         }));
     }
@@ -88,5 +99,40 @@ impl TaskGuard {
 impl Drop for TaskGuard {
     fn drop(&mut self) {
         self.cancel.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn finished_handles_are_reaped_every_interval() {
+        let guard = TaskGuard::new();
+        for _ in 0..CLEANUP_INTERVAL - 1 {
+            guard.spawn(|_| async {});
+        }
+        loop {
+            if guard
+                .handles
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|h| h.is_finished())
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            guard.handles.lock().unwrap().len(),
+            CLEANUP_INTERVAL - 1,
+            "未到清理间隔不应反复全量扫描"
+        );
+
+        guard.spawn(|_| async {});
+        assert_eq!(guard.handles.lock().unwrap().len(), 1);
+
+        assert!(guard.shutdown(Duration::from_secs(1)).await);
     }
 }
