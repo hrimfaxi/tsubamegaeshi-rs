@@ -252,9 +252,13 @@ async fn serve_tls(
 /// （CI 要编 armv7 / i686）。代价是 ring 没有后量子密钥交换，rustls 0.23.48
 /// 起把它的 `default_provider` 标了 deprecated——这里明确接受这个取舍。
 #[allow(deprecated)]
+pub(crate) fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 pub(crate) fn install_crypto_provider() {
     // 重复安装会返回 Err，忽略即可
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_crypto_provider().install_default();
 }
 
 /// 建 TLS 配置。`--check` 也走这里，好让「证书与私钥不配对」在预检阶段暴露。
@@ -866,7 +870,9 @@ mod tests {
         install_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(trusted).unwrap();
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth()
     }

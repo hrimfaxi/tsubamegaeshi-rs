@@ -43,7 +43,11 @@ pub fn client_config(trusted: rustls::pki_types::CertificateDer<'static>) -> rus
     crate::http::install_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(trusted).unwrap();
-    rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth()
+    rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        crate::http::ring_crypto_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth()
 }
