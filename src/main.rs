@@ -176,10 +176,12 @@ async fn main() -> anyhow::Result<()> {
         match AdblockDecoder::new(path).extract_domains() {
             Ok(domains) => {
                 info!("Extracted {} adblock domains", domains.len());
-                let fp_rate = config.adblock_fp_rate.unwrap_or(0.001);
-                match AdblockChecker::new(&domains, fp_rate) {
+                match AdblockChecker::new(&domains) {
                     Ok(checker) => {
-                        info!("AdBlock checker built (fp={:.2}%)", fp_rate * 100.0);
+                        info!(
+                            "AdBlock checker built (exact set, {} domains)",
+                            domains.len()
+                        );
                         Some(Arc::new(checker))
                     }
                     Err(e) => {

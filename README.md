@@ -381,7 +381,7 @@ ipv4_only_domains = ["example.com"]
 ### 广告屏蔽
 
 - 支持加载 AdBlock 规则文件，识别 `||domain^`、`.domain` 和纯域名三种写法，自动跳过注释、`@@` 白名单和带 `$` 选项的规则
-- 布隆过滤器 + 精确集合双重校验：布隆只作快速预筛，最终结果由精确集合确认，**不存在误判**；`adblock_fp_rate` 只影响内存占用
+- 精确集合匹配（HashSet），**不存在误判**（也不再用布隆预筛）；旧配置里的 `adblock_fp_rate` 仅为兼容保留，不再影响行为
 - 匹配逻辑同样逐层覆盖子域名
 - A / AAAA 查询命中时返回空地址（`0.0.0.0` / `::`），HTTPS 查询返回 NODATA，TTL 均为 60 秒
 
@@ -428,7 +428,7 @@ ipv4_only_domains = ["example.com"]
 | `gfwlist_path` | ➖ | — | Base64 编码 GFWList；不配置则关闭该功能 |
 | `gfbloom_fp_rate` | ➖ | `0.001` | 布隆误判率，(0, 1) 开区间 |
 | `adblock_path` | ➖ | — | AdBlock Plus 格式规则；不配置则关闭 |
-| `adblock_fp_rate` | ➖ | `0.001` | 仅影响内存，不影响正确性 |
+| `adblock_fp_rate` | ➖ | `0.001` | 兼容保留（已改为纯精确集合匹配，此项被解析但不再起作用） |
 | `ipv4_list` | ➖ | `/etc/tsubamegaeshi-rs/ipv4.txt` | 污染 IPv4 列表 |
 | `ipv6_list` | ➖ | `/etc/tsubamegaeshi-rs/ipv6.txt` | 污染 IPv6 列表 |
 | `max_polluted_packets` | ➖ | `5` | 国外查询最多丢弃的污染包数；`0` 完全关闭污染检测（列表也不再加载） |
@@ -508,7 +508,7 @@ enable_ipv6_aaaa = false              # 设为 true 启用 AAAA 查询
 
 # ---------- AdBlock ----------
 # adblock_path    = "/etc/tsubamegaeshi-rs/adblock.txt"    # AdBlock Plus 格式；不配置则关闭
-# adblock_fp_rate = 0.001                                  # 默认 0.001，仅影响内存，不影响正确性
+# adblock_fp_rate = 0.001                                  # 兼容保留，已不影响行为（可不写）
 
 # ---------- 污染检测 ----------
 # ipv4_list            = "/etc/tsubamegaeshi-rs/ipv4.txt"  # 污染 IPv4 列表（默认值即此路径）
@@ -649,7 +649,7 @@ OpenWrt package feed 及 Makefile 见 [openwrt-tsubamegaeshi-rs](https://github.
 | `tokio-util` | CancellationToken（任务生命周期管理） |
 | `hickory-proto` | DNS 报文解析与构造 |
 | `maxminddb` | GeoIP2 国家查询 |
-| `bloomfilter` | GFWList / AdBlock 布隆过滤器 |
+| `bloomfilter` | GFWList 布隆过滤器 |
 | `lru` | DNS 响应缓存 |
 | `socket2` | IPv6 双栈监听 socket |
 | `clap` | 命令行参数解析 |

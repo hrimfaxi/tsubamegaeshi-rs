@@ -1,6 +1,5 @@
 use crate::domain_utils::{canonical_domain, canonical_domain_cow, parent_label_suffixes};
-use anyhow::{Result, anyhow, bail};
-use bloomfilter::Bloom;
+use anyhow::{Result, bail};
 use std::collections::HashSet;
 use std::fs;
 
@@ -75,34 +74,27 @@ impl AdblockDecoder {
 }
 
 pub struct AdblockChecker {
-    bloom: Bloom<str>,
     exact: HashSet<String>,
 }
 
 impl AdblockChecker {
-    pub fn new(domains: &[String], fp_rate: f64) -> Result<Self> {
-        let num = domains.len();
-        if num == 0 {
+    pub fn new(domains: &[String]) -> Result<Self> {
+        if domains.is_empty() {
             bail!("No adblock domains");
         }
-        let mut bloom =
-            Bloom::<str>::new_for_fp_rate(num, fp_rate).map_err(|e| anyhow!("{}", e))?;
 
-        let mut exact = HashSet::with_capacity(num);
+        let mut exact = HashSet::with_capacity(domains.len());
         for domain in domains {
-            let domain = canonical_domain(domain);
-            bloom.set(&domain);
-            exact.insert(domain);
+            exact.insert(canonical_domain(domain));
         }
 
-        Ok(Self { bloom, exact })
+        Ok(Self { exact })
     }
 
     pub fn check(&self, domain: &str) -> bool {
         let domain = canonical_domain_cow(domain);
 
-        parent_label_suffixes(&domain)
-            .any(|candidate| self.bloom.check(candidate) && self.exact.contains(candidate))
+        parent_label_suffixes(&domain).any(|candidate| self.exact.contains(candidate))
     }
 }
 
@@ -299,13 +291,13 @@ mod tests {
 
     #[test]
     fn test_checker_new_empty() {
-        let result = AdblockChecker::new(&[], 0.001);
+        let result = AdblockChecker::new(&[]);
         assert!(result.is_err());
     }
 
     #[test]
     fn test_checker_new_ok() {
-        let result = AdblockChecker::new(&["example.com".to_string()], 0.001);
+        let result = AdblockChecker::new(&["example.com".to_string()]);
         assert!(result.is_ok());
     }
 
@@ -313,56 +305,66 @@ mod tests {
 
     #[test]
     fn test_checker_exact_hit() {
-        let checker = AdblockChecker::new(&["example.com".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["example.com".to_string()]).unwrap();
         assert!(checker.check("example.com"));
     }
 
     #[test]
     fn test_checker_subdomain_hit() {
-        let checker = AdblockChecker::new(&["example.com".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["example.com".to_string()]).unwrap();
         assert!(checker.check("www.example.com"));
     }
 
     #[test]
     fn test_checker_deep_subdomain_hit() {
-        let checker = AdblockChecker::new(&["example.com".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["example.com".to_string()]).unwrap();
         assert!(checker.check("a.b.example.com"));
     }
 
     #[test]
     fn test_checker_another_rule_hit() {
-        let checker = AdblockChecker::new(&["ads.test.org".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["ads.test.org".to_string()]).unwrap();
         assert!(checker.check("sub.ads.test.org"));
     }
 
     #[test]
     fn test_checker_false_suffix_miss() {
-        let checker = AdblockChecker::new(&["example.com".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["example.com".to_string()]).unwrap();
         assert!(!checker.check("badexample.com"));
     }
 
     #[test]
     fn test_checker_different_tld_miss() {
-        let checker = AdblockChecker::new(&["example.com".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["example.com".to_string()]).unwrap();
         assert!(!checker.check("example.org"));
     }
 
     #[test]
     fn test_checker_parent_not_hit() {
-        let checker = AdblockChecker::new(&["ads.test.org".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["ads.test.org".to_string()]).unwrap();
         assert!(!checker.check("test.org"));
     }
 
     #[test]
     fn test_checker_case_insensitive() {
-        let checker = AdblockChecker::new(&["Example.COM".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["Example.COM".to_string()]).unwrap();
         assert!(checker.check("example.com"));
         assert!(checker.check("WWW.Example.COM"));
     }
 
     #[test]
     fn test_checker_trailing_dot() {
-        let checker = AdblockChecker::new(&["example.com".to_string()], 0.001).unwrap();
+        let checker = AdblockChecker::new(&["example.com".to_string()]).unwrap();
         assert!(checker.check("www.example.com."));
+    }
+
+    #[test]
+    fn test_checker_large_list_zero_false_positives() {
+        let domains: Vec<String> = (0..500).map(|i| format!("ads-{i}.example")).collect();
+        let checker = AdblockChecker::new(&domains).unwrap();
+        for i in 0..500 {
+            assert!(checker.check(&format!("sub.ads-{i}.example")));
+            assert!(!checker.check(&format!("clean-{i}.example")));
+        }
     }
 }
