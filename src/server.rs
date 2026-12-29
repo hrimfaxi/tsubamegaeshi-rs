@@ -170,7 +170,12 @@ fn classify_answer(request: &[u8], resp: &[u8]) -> RaceVerdict {
 /// 国内 A/AAAA 应答的裁决。纯逻辑：不碰 socket / MMDB / 污染表，便于单元测试。
 ///
 /// - `NoError` 且应答里没有该类型的记录 → NODATA，是否采用由 `trust_nodata` 决定
-/// - 有该类型记录 → 用 `accept` 判断首个地址是否可接受（污染 / 归属地）
+/// - 有该类型记录 → 用 `accept` 判断**首个**地址是否可接受（污染 / 归属地）。
+///   只看首个地址是**有意设计，非漏检**：目前实际出现的污染注入应答都是有且仅有一个
+///   污染 IP 的包；若全量解析并逐条检查第 2..n 条记录，会增加每次国内应答热路径的
+///   解析、污染表与 GeoIP 查询开销而无实际收益，因此不做全量扫描。已知代价是极少数
+///   「真实首条干净 + 末尾追加污染记录」的混合包会把后续记录一并放行（与下方 HTTPS
+///   hints 不同：HTTPS 只在应答显式带 IP hints 时才取，数量少且语义即端点集合，故全查）。
 /// - 其他 RCODE（NXDOMAIN / SERVFAIL …）一律转国外，即便它带了记录
 fn decide_domestic_address(
     rcode: ResponseCode,
@@ -938,6 +943,7 @@ impl DnsServer {
             .answers()
             .iter()
             .any(|rr| rr.record_type() == record_type);
+        // 只取首个地址裁决的理由（污染包仅含一个污染 IP，全扫徒增热路径开销）见 decide_domestic_address 注释
         let first_addr = msg.answers().iter().find_map(|rr| {
             if rr.record_type() == record_type {
                 rr.data().and_then(|d| d.ip_addr())
