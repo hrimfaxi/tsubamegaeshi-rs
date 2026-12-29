@@ -32,12 +32,13 @@ impl AdblockDecoder {
             if line.is_empty() || line.starts_with('!') || line.starts_with('[') {
                 continue;
             }
-            // ABP cosmetic 规则（`##`、`#?#`、`#@#`、`#$#` 等）只作用于页面元素，
-            // 不代表封禁整个域名。单 `#` 留给行内注释
+            // ABP / AdGuard cosmetic 与脚本注入规则（`##`、`#?#`、`#@#`、`#$#`、`#%#` 等）
+            // 只作用于页面元素或注入脚本，不代表封禁整个域名。单 `#` 留给行内注释
             if line.contains("##")
                 || line.contains("#?")
                 || line.contains("#@")
                 || line.contains("#$")
+                || line.contains("#%")
             {
                 continue;
             }
@@ -249,6 +250,8 @@ mod tests {
              example.com#?#div:-abp-has(.ad)\n\
              example.com#@#.ad\n\
              example.com#$#console.log('x')\n\
+             youtube.com#%#//scriptlet(\"prevent-fetch\", \"https:\")\n\
+             example.org#%#window.foo=1\n\
              inline.example.com # comment\n\
              allowed.example.com\n",
         );
