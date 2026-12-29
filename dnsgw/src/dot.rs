@@ -220,47 +220,12 @@ fn log_query(response: &[u8], peer: SocketAddr, started: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AuthMode, AuthSettings, UpstreamSettings};
-    use crate::testutil::{client_config, test_pki, write_temp_file};
+    use crate::testutil::{app_settings, client_config, query_packet, test_pki, write_temp_file};
     use tokio::net::UdpSocket;
     use tokio_rustls::TlsConnector;
 
     fn settings(upstream: SocketAddr) -> crate::config::Settings {
-        crate::config::Settings {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            tls: None,
-            dot: None,
-            path: "/dns-query".to_string(),
-            secret_path: None,
-            max_body_bytes: 4096,
-            body_read_timeout: Duration::from_secs(5),
-            upstream: UpstreamSettings {
-                addr: upstream,
-                timeout: Duration::from_millis(500),
-                tcp_fallback: false,
-                max_inflight: 8,
-            },
-            auth: AuthSettings {
-                mode: AuthMode::None,
-                username: String::new(),
-                password: String::new(),
-                allowed_cidrs: Vec::new(),
-                www_authenticate: false,
-            },
-            log_level: "error".to_string(),
-        }
-    }
-
-    fn query_packet(name: &str, id: u16) -> Vec<u8> {
-        use hickory_proto::op::{Message, MessageType, Query};
-        use hickory_proto::rr::{Name, RecordType};
-
-        let mut message = Message::new();
-        message
-            .set_id(id)
-            .set_message_type(MessageType::Query)
-            .add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
-        message.to_vec().unwrap()
+        app_settings(upstream, 500, false, 8)
     }
 
     /// 起一个会回一条 A 记录的 UDP 上游

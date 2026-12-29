@@ -168,29 +168,10 @@ async fn before<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::{query_packet, upstream_settings as settings};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::net::TcpListener;
-
-    fn settings(addr: SocketAddr, timeout_ms: u64) -> UpstreamSettings {
-        UpstreamSettings {
-            addr,
-            timeout: Duration::from_millis(timeout_ms),
-            tcp_fallback: true,
-            max_inflight: 4,
-        }
-    }
-
-    fn query_packet(name: &str, id: u16) -> Vec<u8> {
-        use hickory_proto::op::{Message, MessageType, Query};
-        use hickory_proto::rr::{Name, RecordType};
-        let mut message = Message::new();
-        message
-            .set_id(id)
-            .set_message_type(MessageType::Query)
-            .add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
-        message.to_vec().unwrap()
-    }
 
     fn as_response(mut packet: Vec<u8>, truncated: bool) -> Vec<u8> {
         packet[2] |= 0x80;
