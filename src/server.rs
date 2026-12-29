@@ -761,7 +761,7 @@ impl DnsServer {
         &self,
         ctx: &RequestContext<'_>,
         upstreams: &[SocketAddr],
-        tag: &str,
+        tag: impl std::fmt::Display,
     ) -> Vec<u8> {
         let resp = self
             .race_upstreams_or_servfail(ctx.request, ctx.query_msg, upstreams)
@@ -775,7 +775,7 @@ impl DnsServer {
             ctx.clean_domain,
             ctx.kind.cache_qtype(),
             &resp,
-            ctx.kind.cache_skip_tag(),
+            ctx.kind.tag("CACHE-SKIP"),
         )
         .await;
 
@@ -785,7 +785,11 @@ impl DnsServer {
     }
 
     /// 向国外上游查询，打印日志，并按条件缓存和打标，最后回复客户端
-    async fn forward_foreign_cached(&self, ctx: &RequestContext<'_>, tag: &str) -> Vec<u8> {
+    async fn forward_foreign_cached(
+        &self,
+        ctx: &RequestContext<'_>,
+        tag: impl std::fmt::Display,
+    ) -> Vec<u8> {
         let upstreams = &self.foreign_upstream;
         let resp = self
             .foreign_query(
@@ -814,12 +818,12 @@ impl DnsServer {
         {
             debug!(
                 "[{}] {} -> dnsmasq",
-                ctx.kind.special_tag(),
+                ctx.kind.tag("SPECIAL"),
                 ctx.clean_domain
             );
 
             let resp = self
-                .forward_and_cache(ctx, upstreams, ctx.kind.special_tag())
+                .forward_and_cache(ctx, upstreams, ctx.kind.tag("SPECIAL"))
                 .await;
 
             return Some(resp);
@@ -830,13 +834,13 @@ impl DnsServer {
         {
             debug!(
                 "[{}] {} -> {:?}",
-                ctx.kind.force_domestic_tag(),
+                ctx.kind.tag("FORCE-DOMESTIC"),
                 ctx.clean_domain,
                 self.domestic_upstream
             );
 
             let resp = self
-                .forward_and_cache(ctx, &self.domestic_upstream, ctx.kind.force_domestic_tag())
+                .forward_and_cache(ctx, &self.domestic_upstream, ctx.kind.tag("FORCE-DOMESTIC"))
                 .await;
 
             return Some(resp);
@@ -847,13 +851,13 @@ impl DnsServer {
         {
             debug!(
                 "[{}] {} -> {:?}",
-                ctx.kind.force_foreign_tag(),
+                ctx.kind.tag("FORCE-FOREIGN"),
                 ctx.clean_domain,
                 self.foreign_upstream
             );
 
             let resp = self
-                .forward_foreign_cached(ctx, ctx.kind.force_foreign_tag())
+                .forward_foreign_cached(ctx, ctx.kind.tag("FORCE-FOREIGN"))
                 .await;
 
             return Some(resp);
@@ -864,12 +868,12 @@ impl DnsServer {
         {
             trace!(
                 "[{}] {} in gfwlist, direct to foreign",
-                ctx.kind.gfwlist_tag(),
+                ctx.kind.tag("GFWLIST"),
                 ctx.clean_domain
             );
 
             let resp = self
-                .forward_foreign_cached(ctx, ctx.kind.gfwlist_tag())
+                .forward_foreign_cached(ctx, ctx.kind.tag("GFWLIST"))
                 .await;
             return Some(resp);
         }
@@ -1083,7 +1087,7 @@ impl DnsServer {
                 ctx.kind.cache_qtype(),
                 ctx.query_msg.id(),
                 ctx.src,
-                ctx.kind.cache_hit_tag(),
+                ctx.kind.tag("CACHE-HIT"),
             )
             .await
         {
@@ -1098,7 +1102,7 @@ impl DnsServer {
         // 普通域名：先查国内，根据 A/AAAA 各自规则判断是否使用国内结果
         debug!(
             "[{}] {} -> {:?}",
-            ctx.kind.domestic_tag(),
+            ctx.kind.tag("DOMESTIC"),
             ctx.clean_domain,
             self.domestic_upstream
         );
@@ -1111,7 +1115,7 @@ impl DnsServer {
 
         let (final_resp, chosen_tag, chosen_upstream) = if use_domestic {
             let resp = domestic_resp.expect("domestic_resp must be Some when use_domestic is true");
-            (resp, ctx.kind.domestic_tag(), &self.domestic_upstream)
+            (resp, ctx.kind.tag("DOMESTIC"), &self.domestic_upstream)
         } else {
             let resp = self
                 .foreign_query(
@@ -1122,7 +1126,7 @@ impl DnsServer {
                     ctx.clean_domain,
                 )
                 .await;
-            (resp, ctx.kind.foreign_tag(), &self.foreign_upstream)
+            (resp, ctx.kind.tag("FOREIGN"), &self.foreign_upstream)
         };
 
         debug_print_first_ip(&final_resp, chosen_tag, ctx.clean_domain, chosen_upstream);
@@ -1140,7 +1144,7 @@ impl DnsServer {
         qtype_num: u16,
         req_id: u16,
         src: SocketAddr,
-        hit_tag: &str,
+        hit_tag: impl std::fmt::Display,
     ) -> Option<Vec<u8>> {
         let cache = self.cache.as_ref()?;
 
@@ -1158,7 +1162,7 @@ impl DnsServer {
         domain: &str,
         qtype_num: u16,
         response: &[u8],
-        skip_tag: &str,
+        skip_tag: impl std::fmt::Display,
     ) {
         let Some(cache) = &self.cache else {
             return;
