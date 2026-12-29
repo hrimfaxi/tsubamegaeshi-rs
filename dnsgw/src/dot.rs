@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
@@ -42,6 +42,16 @@ pub async fn serve(
     // 连接数上限复用 max_inflight：空闲连接也占 fd 与内存
     let connections = Arc::new(Semaphore::new(app.max_inflight()));
     let mut connection_tasks = tokio::task::JoinSet::new();
+    // 外部 shutdown 用 Notify + notify_one：只存一个许可，多个等待者直接等
+    // shutdown.notified() 会抢许可、只醒一个。这里派一个唯一的转发任务消费许可，
+    // 改由 watch 频道广播给 accept 循环与所有连接；notify_one 提前发送也不会丢。
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let forward_shutdown = Arc::clone(&shutdown);
+    let forwarder = tokio::spawn(async move {
+        forward_shutdown.notified().await;
+        stop_tx.send_replace(true);
+    });
+    let mut accept_stop = stop_rx.clone();
     tracing::info!(
         listen = %listener.local_addr()?,
         max_connections = app.max_inflight(),
@@ -56,7 +66,7 @@ pub async fn serve(
         }
 
         let (stream, peer) = tokio::select! {
-            _ = shutdown.notified() => break,
+            _ = accept_stop.changed() => break,
             accepted = listener.accept() => match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
@@ -89,16 +99,23 @@ pub async fn serve(
         // 每连接派生 DoT 专用 TLS 配置：共用证书、清空 ALPN（原因见 dot_server_config）
         let acceptor = TlsAcceptor::from(dot_server_config(config.get_inner()));
         let app = Arc::clone(&app);
+        let mut hs_stop = stop_rx.clone();
+        let conn_stop = stop_rx.clone();
         connection_tasks.spawn(async move {
             let _permit = permit;
-            match timeout(IDLE_TIMEOUT, acceptor.accept(stream)).await {
-                Ok(Ok(tls)) => handle_connection(tls, app, peer).await,
-                Ok(Err(error)) => tracing::debug!(client = %peer.ip(), "DoT 握手失败: {error}"),
-                Err(_) => tracing::debug!(client = %peer.ip(), "DoT 握手超时"),
+            tokio::select! {
+                _ = hs_stop.changed() => {}
+                result = timeout(IDLE_TIMEOUT, acceptor.accept(stream)) => match result {
+                    Ok(Ok(tls)) => handle_connection(tls, app, peer, conn_stop).await,
+                    Ok(Err(error)) => tracing::debug!(client = %peer.ip(), "DoT 握手失败: {error}"),
+                    Err(_) => tracing::debug!(client = %peer.ip(), "DoT 握手超时"),
+                }
             }
         });
     }
 
+    // accept_stop 能变 true 说明 stop_tx.send_replace(true) 已执行完，forwarder 必已结束
+    let _ = forwarder.await;
     tracing::info!("DoT 停止接受新连接，等待在途连接完成");
     while let Some(result) = connection_tasks.join_next().await {
         if let Err(error) = result {
@@ -113,13 +130,21 @@ async fn handle_connection(
     mut stream: tokio_rustls::server::TlsStream<TcpStream>,
     app: Arc<App>,
     peer: SocketAddr,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
     loop {
+        // 在途查询已在上一轮完整回完；进入下一次空闲读取前先看关闭标志，不再干等 IDLE_TIMEOUT
+        if *stop_rx.borrow_and_update() {
+            return;
+        }
         // 2 字节长度前缀（RFC 7858 §3.3）
         let mut length = [0u8; 2];
-        match timeout(IDLE_TIMEOUT, stream.read_exact(&mut length)).await {
-            Ok(Ok(_)) => {}
-            _ => return, // 空闲超时或对端关闭
+        tokio::select! {
+            _ = stop_rx.changed() => return,
+            result = timeout(IDLE_TIMEOUT, stream.read_exact(&mut length)) => match result {
+                Ok(Ok(_)) => {}
+                _ => return, // 空闲超时或对端关闭
+            }
         }
         let length = u16::from_be_bytes(length) as usize;
         if length < dns::HEADER_LEN {
@@ -130,15 +155,19 @@ async fn handle_connection(
         let mut request = vec![0u8; length];
         // 只认 Ok(Ok(_))：客户端发了一半就断开时是 Ok(Err(..))，
         // 不能拿半截缓冲区去做校验和转发
-        match timeout(IDLE_TIMEOUT, stream.read_exact(&mut request)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                tracing::debug!(client = %peer.ip(), "DoT 读取报文失败: {error}");
-                return;
-            }
-            Err(_) => {
-                tracing::debug!(client = %peer.ip(), "DoT 读取报文超时");
-                return;
+        // 尚未发到上游，收到关闭信号可直接断开；一旦进入 app.query 就完整回完在途查询
+        tokio::select! {
+            _ = stop_rx.changed() => return,
+            result = timeout(IDLE_TIMEOUT, stream.read_exact(&mut request)) => match result {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    tracing::debug!(client = %peer.ip(), "DoT 读取报文失败: {error}");
+                    return;
+                }
+                Err(_) => {
+                    tracing::debug!(client = %peer.ip(), "DoT 读取报文超时");
+                    return;
+                }
             }
         }
 
@@ -563,6 +592,60 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        std::fs::remove_file(&cert).ok();
+        std::fs::remove_file(&key).ok();
+    }
+
+    /// 多个客户端保持空闲长连接时，收到关闭信号应立即收尾，不等 30 秒 IDLE_TIMEOUT、
+    /// 也不需要客户端先断开（单 notify_one 许可广播到全部连接）
+    #[tokio::test]
+    async fn idle_connections_close_promptly_on_shutdown() {
+        let (cert_pem, key_pem, ca) = test_pki("localhost");
+        let cert = write_temp_file("dot-idle-stop-cert", "pem", &cert_pem);
+        let key = write_temp_file("dot-idle-stop-key", "pem", &key_pem);
+        let tls_config = crate::http::build_tls_config(&crate::config::TlsFiles {
+            cert_file: cert.clone(),
+            key_file: key.clone(),
+        })
+        .await
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Arc::new(App::new(&settings(answering_upstream().await)));
+        let shutdown = Arc::new(Notify::new());
+        let mut task = tokio::spawn(serve(listener, tls_config, app, shutdown.clone()));
+
+        let mut conns = Vec::new();
+        for _ in 0..3 {
+            let (conn, _) = tokio::time::timeout(
+                Duration::from_secs(2),
+                dot_connect(addr, ca.as_ref().to_vec(), Vec::new()),
+            )
+            .await
+            .expect("空闲连接握手不应超时")
+            .unwrap();
+            conns.push(conn);
+        }
+        // 第一条连接先跑通一次查询，确认连接确实可用
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            exchange(&mut conns[0], &query_packet("example.com", 77)),
+        )
+        .await
+        .expect("已有连接上的查询应有回应")
+        .unwrap();
+        assert_eq!(dns::inspect(&resp).unwrap().rcode, Some("NOERROR"));
+
+        shutdown.notify_one();
+        // 测试保持 3 个连接都不断开：serve 仍须在远小于 IDLE_TIMEOUT(30s) 内退出
+        tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .expect("空闲长连接不应阻塞关闭")
+            .unwrap()
+            .unwrap();
+
+        drop(conns);
         std::fs::remove_file(&cert).ok();
         std::fs::remove_file(&key).ok();
     }

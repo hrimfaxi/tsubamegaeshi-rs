@@ -83,6 +83,7 @@ pub async fn serve(settings: Settings) -> anyhow::Result<()> {
     };
 
     let shutdown = Arc::new(tokio::sync::Notify::new());
+    let drain_deadline = Arc::new(tokio::sync::OnceCell::new());
     let grace = graceful_shutdown_timeout(&settings);
     let (app, dot_task) = assemble(
         &settings,
@@ -93,9 +94,26 @@ pub async fn serve(settings: Settings) -> anyhow::Result<()> {
 
     let result = match (settings.tls.clone(), config) {
         (Some(tls), Some(config)) => {
-            serve_tls(settings, tls, app, config, grace, Arc::clone(&shutdown)).await
+            serve_tls(
+                settings,
+                tls,
+                app,
+                config,
+                grace,
+                Arc::clone(&shutdown),
+                Arc::clone(&drain_deadline),
+            )
+            .await
         }
-        _ => serve_plaintext(settings, app, Arc::clone(&shutdown)).await,
+        _ => {
+            serve_plaintext(
+                settings,
+                app,
+                Arc::clone(&shutdown),
+                Arc::clone(&drain_deadline),
+            )
+            .await
+        }
     };
     // 通知 DoT 停止接受新连接并等待在途连接收尾。信号处理器里已提前通知过一次
     //（让 DoH 与 DoT 并行 drain），这里再发一次作为兜底。
@@ -105,16 +123,30 @@ pub async fn serve(settings: Settings) -> anyhow::Result<()> {
     // 这里只有一个消费者（dot::serve），所以存一个许可正好。
     shutdown.notify_one();
     if let Some(dot_task) = dot_task {
-        match tokio::time::timeout(grace, dot_task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::warn!("DoT 任务异常退出: {error}"),
-            Err(_) => tracing::warn!(
-                grace_ms = grace.as_millis() as u64,
-                "DoT 优雅退出超时，强制关闭剩余连接"
-            ),
-        }
+        // 与 DoH 共享同一个 drain 截止时刻：DoH 若已耗掉大部分 grace，DoT 只花剩余预算，
+        // 不再从 DoH 退出时重新起一个完整 grace（否则停机最长可达 2*grace）
+        wait_dot_task(dot_task, drain_deadline.get().copied(), grace).await;
     }
     result
+}
+
+async fn wait_dot_task(
+    dot_task: tokio::task::JoinHandle<()>,
+    deadline: Option<tokio::time::Instant>,
+    grace: Duration,
+) {
+    let result = match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, dot_task).await,
+        None => tokio::time::timeout(grace, dot_task).await,
+    };
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!("DoT 任务异常退出: {error}"),
+        Err(_) => tracing::warn!(
+            grace_ms = grace.as_millis() as u64,
+            "DoT 优雅退出超时，强制关闭剩余连接"
+        ),
+    }
 }
 
 /// 组装运行期状态：**一个** `App` 供 DoH 与 DoT 共用，DoT 监听也在这里拉起。
@@ -177,6 +209,7 @@ async fn serve_plaintext(
     settings: Settings,
     app: Arc<App>,
     dot_shutdown: Arc<tokio::sync::Notify>,
+    drain_deadline: Arc<tokio::sync::OnceCell<tokio::time::Instant>>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(settings.listen).await?;
     let grace = graceful_shutdown_timeout(&settings);
@@ -188,6 +221,7 @@ async fn serve_plaintext(
     )
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
+        let _ = drain_deadline.set(tokio::time::Instant::now() + grace);
         dot_shutdown.notify_one();
         notify_signal.notify_one();
     })
@@ -218,6 +252,7 @@ async fn serve_tls(
     config: axum_server::tls_rustls::RustlsConfig,
     grace: Duration,
     dot_shutdown: Arc<tokio::sync::Notify>,
+    drain_deadline: Arc<tokio::sync::OnceCell<tokio::time::Instant>>,
 ) -> anyhow::Result<()> {
     // 先绑再建服务：端口占用能在启动阶段直接报出来
     let listener = std::net::TcpListener::bind(settings.listen)?;
@@ -230,6 +265,7 @@ async fn serve_tls(
         tls,
         grace,
         dot_shutdown,
+        drain_deadline,
     ));
 
     // TCP_NODELAY：hyper 会把响应头与正文分两次写，小应答在 Nagle + 延迟 ACK
@@ -284,6 +320,7 @@ async fn serve_signals(
     tls: crate::config::TlsFiles,
     grace: Duration,
     dot_shutdown: Arc<tokio::sync::Notify>,
+    drain_deadline: Arc<tokio::sync::OnceCell<tokio::time::Instant>>,
 ) {
     use tokio::signal::unix::{SignalKind, signal};
 
@@ -319,6 +356,7 @@ async fn serve_signals(
         grace_ms = grace.as_millis() as u64,
         "开始优雅退出，等待在途请求完成"
     );
+    let _ = drain_deadline.set(tokio::time::Instant::now() + grace);
     dot_shutdown.notify_one();
     handle.graceful_shutdown(Some(grace));
 }
@@ -928,6 +966,32 @@ mod tests {
             grace,
             s.body_read_timeout + s.upstream.timeout + Duration::from_secs(5)
         );
+    }
+
+    #[tokio::test]
+    async fn dot_wait_uses_shared_deadline_not_fresh_grace() {
+        // 模拟 DoH 已把 grace 用掉大半：共享 deadline 只剩 50ms，而传入的 grace 是 30s。
+        // 若错误地重新起一份完整 grace，下面外层 1s 超时就会触发失败。
+        let stuck = tokio::spawn(std::future::pending::<()>());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_dot_task(
+                stuck,
+                Some(tokio::time::Instant::now() + Duration::from_millis(50)),
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("DoT 等待必须受共享 drain deadline 约束，不能重新起一份完整 grace");
+
+        // 无共享 deadline（非信号异常退出兜底）时正常完成的任务应立即通过
+        let quick = tokio::spawn(async move {});
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_dot_task(quick, None, Duration::from_secs(5)),
+        )
+        .await
+        .expect("无 deadline 兜底路径应正常等待完成");
     }
 
     #[tokio::test]
