@@ -1,6 +1,65 @@
-//! 测试共用的小工具：临时文件与现场生成的 PKI。
+//! 测试共用的小工具：临时文件、现场生成的 PKI、DNS 查询报文与测试配置。
 //!
 //! 证书在测试里现生成，仓库里不放私钥。
+
+/// 构造 A 记录的 DNS 查询报文（指定域名与事务 ID）
+pub fn query_packet(name: &str, id: u16) -> Vec<u8> {
+    use hickory_proto::op::{Message, MessageType, Query};
+    use hickory_proto::rr::{Name, RecordType};
+
+    let mut message = Message::new();
+    message
+        .set_id(id)
+        .set_message_type(MessageType::Query)
+        .add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+    message.to_vec().unwrap()
+}
+
+/// `Upstream` 测试配置：默认 `tcp_fallback = true`、`max_inflight = 4`
+pub fn upstream_settings(
+    addr: std::net::SocketAddr,
+    timeout_ms: u64,
+) -> crate::config::UpstreamSettings {
+    crate::config::UpstreamSettings {
+        addr,
+        timeout: std::time::Duration::from_millis(timeout_ms),
+        tcp_fallback: true,
+        max_inflight: 4,
+    }
+}
+
+/// 网关完整测试配置：`AuthMode::None`、监听 `127.0.0.1:0`（系统分配端口）、DoH 路径 `/dns-query`，
+/// 上游超时 / TCP 回退 / 并发上限由各测试套件按需传入
+pub fn app_settings(
+    upstream: std::net::SocketAddr,
+    timeout_ms: u64,
+    tcp_fallback: bool,
+    max_inflight: usize,
+) -> crate::config::Settings {
+    crate::config::Settings {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        tls: None,
+        dot: None,
+        path: "/dns-query".to_string(),
+        secret_path: None,
+        max_body_bytes: 4096,
+        body_read_timeout: std::time::Duration::from_millis(5000),
+        upstream: crate::config::UpstreamSettings {
+            addr: upstream,
+            timeout: std::time::Duration::from_millis(timeout_ms),
+            tcp_fallback,
+            max_inflight,
+        },
+        auth: crate::config::AuthSettings {
+            mode: crate::config::AuthMode::None,
+            username: String::new(),
+            password: String::new(),
+            allowed_cidrs: Vec::new(),
+            www_authenticate: false,
+        },
+        log_level: "error".to_string(),
+    }
+}
 
 use std::io::Write;
 

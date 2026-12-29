@@ -597,23 +597,15 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AuthMode, UpstreamSettings};
+    use crate::config::AuthMode;
+    use crate::testutil::{app_settings, client_config, query_packet};
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use hickory_proto::op::{Message, MessageType, Query, ResponseCode};
-    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_proto::op::{Message, MessageType, ResponseCode};
+    use hickory_proto::rr::{Name, RData, Record};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UdpSocket;
-
-    fn query_packet(name: &str, id: u16) -> Vec<u8> {
-        let mut message = Message::new();
-        message
-            .set_id(id)
-            .set_message_type(MessageType::Query)
-            .add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
-        message.to_vec().unwrap()
-    }
 
     fn answer_packet(request: &[u8], ttl: Option<u32>) -> Vec<u8> {
         let mut message = Message::from_vec(request).unwrap();
@@ -716,29 +708,7 @@ mod tests {
     }
 
     fn settings(upstream: SocketAddr) -> Settings {
-        Settings {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            path: "/dns-query".to_string(),
-            secret_path: None,
-            max_body_bytes: 4096,
-            body_read_timeout: Duration::from_millis(5000),
-            tls: None,
-            dot: None,
-            upstream: UpstreamSettings {
-                addr: upstream,
-                timeout: Duration::from_millis(1000),
-                tcp_fallback: true,
-                max_inflight: 4,
-            },
-            auth: crate::config::AuthSettings {
-                mode: AuthMode::None,
-                username: String::new(),
-                password: String::new(),
-                allowed_cidrs: Vec::new(),
-                www_authenticate: false,
-            },
-            log_level: "error".to_string(),
-        }
+        app_settings(upstream, 1000, true, 4)
     }
 
     async fn start(settings: Settings) -> SocketAddr {
@@ -864,20 +834,6 @@ mod tests {
             leaf_key.serialize_pem(),
             ca_cert.der().clone(),
         )
-    }
-
-    // rustls 0.23.49 起 `ClientConfig::builder` 标了 deprecated。它用的是进程默认 provider，
-    // 而这里的 `install_crypto_provider` 已经装好 ring；测试里沿用这个取舍。
-    #[allow(deprecated)]
-    fn client_config(trusted: rustls::pki_types::CertificateDer<'static>) -> rustls::ClientConfig {
-        install_crypto_provider();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(trusted).unwrap();
-        rustls::ClientConfig::builder_with_provider(Arc::new(ring_crypto_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth()
     }
 
     /// 起一个 TLS 实例，返回地址与配置（配置用来模拟 SIGHUP 重载）
