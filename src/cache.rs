@@ -63,7 +63,7 @@ impl DnsCache {
         domain: &str,
         qtype_num: u16,
         response: &[u8],
-        skip_tag: &str,
+        skip_tag: impl std::fmt::Display,
     ) {
         let Ok(msg) = Message::from_vec(response) else {
             return;

@@ -27,68 +27,32 @@ impl AddressQueryKind {
         }
     }
 
-    pub fn cache_hit_tag(self) -> &'static str {
+    pub const fn suffix(self) -> &'static str {
         match self {
-            AddressQueryKind::A => "CACHE-HIT",
-            AddressQueryKind::Aaaa => "CACHE-HIT-AAAA",
-            AddressQueryKind::Https => "CACHE-HIT-HTTPS",
+            AddressQueryKind::A => "",
+            AddressQueryKind::Aaaa => "-AAAA",
+            AddressQueryKind::Https => "-HTTPS",
         }
     }
 
-    pub fn cache_skip_tag(self) -> &'static str {
-        match self {
-            AddressQueryKind::A => "CACHE-SKIP",
-            AddressQueryKind::Aaaa => "CACHE-SKIP-AAAA",
-            AddressQueryKind::Https => "CACHE-SKIP-HTTPS",
-        }
+    /// 按地址查询类型生成零分配的日志 tag：`Display` 时拼接 `前缀` + 后缀，不堆分配 `String`。
+    /// 例：`kind.tag("CACHE-HIT")` 格式化后为 `"CACHE-HIT"` / `"CACHE-HIT-AAAA"` / `"CACHE-HIT-HTTPS"`。
+    pub const fn tag(self, prefix: &'static str) -> QueryTag {
+        QueryTag { prefix, kind: self }
     }
+}
 
-    pub fn special_tag(self) -> &'static str {
-        match self {
-            AddressQueryKind::A => "SPECIAL",
-            AddressQueryKind::Aaaa => "SPECIAL-AAAA",
-            AddressQueryKind::Https => "SPECIAL-HTTPS",
-        }
-    }
+/// 日志 tag 的零分配视图：`Display` 时写出 `"{prefix}{kind.suffix()}"`（两者都是 `&'static str`）。
+#[derive(Clone, Copy)]
+pub struct QueryTag {
+    prefix: &'static str,
+    kind: AddressQueryKind,
+}
 
-    pub fn force_domestic_tag(self) -> &'static str {
-        match self {
-            AddressQueryKind::A => "FORCE-DOMESTIC",
-            AddressQueryKind::Aaaa => "FORCE-DOMESTIC-AAAA",
-            AddressQueryKind::Https => "FORCE-DOMESTIC-HTTPS",
-        }
-    }
-
-    pub fn force_foreign_tag(self) -> &'static str {
-        match self {
-            AddressQueryKind::A => "FORCE-FOREIGN",
-            AddressQueryKind::Aaaa => "FORCE-FOREIGN-AAAA",
-            AddressQueryKind::Https => "FORCE-FOREIGN-HTTPS",
-        }
-    }
-
-    pub fn gfwlist_tag(self) -> &'static str {
-        match self {
-            AddressQueryKind::A => "GFWLIST",
-            AddressQueryKind::Aaaa => "GFWLIST-AAAA",
-            AddressQueryKind::Https => "GFWLIST-HTTPS",
-        }
-    }
-
-    pub fn domestic_tag(self) -> &'static str {
-        match self {
-            AddressQueryKind::A => "DOMESTIC",
-            AddressQueryKind::Aaaa => "DOMESTIC-AAAA",
-            AddressQueryKind::Https => "DOMESTIC-HTTPS",
-        }
-    }
-
-    pub fn foreign_tag(self) -> &'static str {
-        match self {
-            AddressQueryKind::A => "FOREIGN",
-            AddressQueryKind::Aaaa => "FOREIGN-AAAA",
-            AddressQueryKind::Https => "FOREIGN-HTTPS",
-        }
+impl std::fmt::Display for QueryTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.prefix)?;
+        f.write_str(self.kind.suffix())
     }
 }
 
@@ -280,7 +244,7 @@ pub fn rewrite_dns_id(data: &mut [u8], id: u16) {
 
 pub fn debug_print_first_ip(
     resp: &[u8],
-    tag: &str,
+    tag: impl std::fmt::Display,
     domain: &str,
     upstreams: &[std::net::SocketAddr],
 ) {
@@ -293,13 +257,13 @@ pub fn debug_print_first_ip(
     let upstreams = format_upstreams(upstreams);
 
     if let Some(ip) = ip_list.first() {
-        debug!("[{}] {} -> {} = {}", tag, domain, upstreams, ip);
+        debug!("[{}] {} -> {} = {}", &tag, domain, upstreams, ip);
         return;
     }
 
     debug!(
         "[{}] {} -> {} (no A/AAAA/HTTPS answer)",
-        tag, domain, upstreams
+        &tag, domain, upstreams
     );
 }
 
@@ -675,5 +639,49 @@ mod tests {
         let mut buf: Vec<u8> = vec![];
         rewrite_dns_id(&mut buf, 0x1234);
         assert!(buf.is_empty());
+    }
+
+    // ========== AddressQueryKind::tag ==========
+
+    #[test]
+    fn test_address_query_kind_tag_matches_legacy_strings() {
+        let cases = [
+            (
+                "CACHE-HIT",
+                "CACHE-HIT",
+                "CACHE-HIT-AAAA",
+                "CACHE-HIT-HTTPS",
+            ),
+            (
+                "CACHE-SKIP",
+                "CACHE-SKIP",
+                "CACHE-SKIP-AAAA",
+                "CACHE-SKIP-HTTPS",
+            ),
+            ("SPECIAL", "SPECIAL", "SPECIAL-AAAA", "SPECIAL-HTTPS"),
+            (
+                "FORCE-DOMESTIC",
+                "FORCE-DOMESTIC",
+                "FORCE-DOMESTIC-AAAA",
+                "FORCE-DOMESTIC-HTTPS",
+            ),
+            (
+                "FORCE-FOREIGN",
+                "FORCE-FOREIGN",
+                "FORCE-FOREIGN-AAAA",
+                "FORCE-FOREIGN-HTTPS",
+            ),
+            ("GFWLIST", "GFWLIST", "GFWLIST-AAAA", "GFWLIST-HTTPS"),
+            ("DOMESTIC", "DOMESTIC", "DOMESTIC-AAAA", "DOMESTIC-HTTPS"),
+            ("FOREIGN", "FOREIGN", "FOREIGN-AAAA", "FOREIGN-HTTPS"),
+        ];
+        for (prefix, a, aaaa, https) in cases {
+            assert_eq!(AddressQueryKind::A.tag(prefix).to_string(), a);
+            assert_eq!(AddressQueryKind::Aaaa.tag(prefix).to_string(), aaaa);
+            assert_eq!(AddressQueryKind::Https.tag(prefix).to_string(), https);
+        }
+        assert_eq!(AddressQueryKind::A.cache_qtype(), DNS_TYPE_A);
+        assert_eq!(AddressQueryKind::Aaaa.cache_qtype(), DNS_TYPE_AAAA);
+        assert_eq!(AddressQueryKind::Https.cache_qtype(), DNS_TYPE_HTTPS);
     }
 }
