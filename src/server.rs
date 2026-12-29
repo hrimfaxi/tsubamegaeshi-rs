@@ -1270,7 +1270,7 @@ impl DnsServer {
                     src,
                 };
 
-                Some(self.handle_address_request(ctx).await)
+                self.handle_address_request(ctx).await
             }
 
             RecordType::AAAA => {
@@ -1282,7 +1282,7 @@ impl DnsServer {
                     src,
                 };
 
-                Some(self.handle_address_request(ctx).await)
+                self.handle_address_request(ctx).await
             }
 
             RecordType::HTTPS => {
@@ -1293,7 +1293,7 @@ impl DnsServer {
                     clean_domain: &clean_domain,
                     src,
                 };
-                Some(self.handle_address_request(ctx).await)
+                self.handle_address_request(ctx).await
             }
 
             _ => {
@@ -1303,60 +1303,70 @@ impl DnsServer {
                     tag, clean_domain, qtype, upstreams
                 );
 
-                let _ = self
+                let result = self
                     .forward_to_upstream(&request, &query_msg, upstreams, &src)
                     .await;
-                None
+                let elapsed_ms = started_at.elapsed().as_secs_f64() * 1000.0;
+
+                match result {
+                    Ok(data) => {
+                        // debug 关闭时不解析回包，避免给每次非地址查询白付解析与分配开销
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            let rcode = Message::from_vec(&data).ok().map(|m| m.response_code());
+                            debug!(
+                                "[DONE] {} type={:?} from={} cost={:.3}ms rcode={:?}",
+                                clean_domain, qtype, src, elapsed_ms, rcode
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[DONE] {} type={:?} from={} cost={:.3}ms send response failed: {}",
+                            clean_domain, qtype, src, elapsed_ms, e
+                        );
+                    }
+                }
+
+                return;
             }
         };
 
         let elapsed_ms = started_at.elapsed().as_secs_f64() * 1000.0;
 
-        // 提取第一个 IP 用于日志
-        let first_ip = final_resp.as_ref().and_then(|resp| {
-            extract_answer_ips(resp)
-                .ok()
-                .and_then(|ips| ips.into_iter().next())
-        });
+        // 提取第一个 IP 用于日志（走到这里 qtype 必为 A/AAAA/HTTPS）
+        let first_ip = extract_answer_ips(&final_resp)
+            .ok()
+            .and_then(|ips| ips.into_iter().next());
 
-        match (qtype, first_ip) {
-            (_, Some(ip)) => {
-                debug!(
-                    "[DONE] {} type={:?} from={} cost={:.3}ms ip={}",
-                    clean_domain, qtype, src, elapsed_ms, ip
-                );
-            }
-            (RecordType::A | RecordType::AAAA | RecordType::HTTPS, None) => {
-                // 检查 RCODE：SERVFAIL 才告警，NoError/NXDOMAIN 是正常结果
-                let rcode = final_resp
-                    .as_ref()
-                    .and_then(|resp| Message::from_vec(resp).ok().map(|m| m.response_code()));
-                match rcode {
-                    Some(ResponseCode::NoError) => {
-                        debug!(
-                            "[DONE] {} type={:?} from={} cost={:.3}ms (NODATA)",
-                            clean_domain, qtype, src, elapsed_ms
-                        );
-                    }
-                    Some(ResponseCode::NXDomain) => {
-                        debug!(
-                            "[DONE] {} type={:?} from={} cost={:.3}ms (NXDOMAIN)",
-                            clean_domain, qtype, src, elapsed_ms
-                        );
-                    }
-                    _ => {
-                        warn!(
-                            "[DONE] {} type={:?} from={} cost={:.3}ms (no answer, rcode={:?})",
-                            clean_domain, qtype, src, elapsed_ms, rcode
-                        );
-                    }
+        if let Some(ip) = first_ip {
+            debug!(
+                "[DONE] {} type={:?} from={} cost={:.3}ms ip={}",
+                clean_domain, qtype, src, elapsed_ms, ip
+            );
+        } else {
+            // 检查 RCODE：SERVFAIL 才告警，NoError/NXDOMAIN 是正常结果
+            let rcode = Message::from_vec(&final_resp)
+                .ok()
+                .map(|m| m.response_code());
+            match rcode {
+                Some(ResponseCode::NoError) => {
+                    debug!(
+                        "[DONE] {} type={:?} from={} cost={:.3}ms (NODATA)",
+                        clean_domain, qtype, src, elapsed_ms
+                    );
                 }
-            }
-            _ => {
-                debug!(
-                    "[DONE] {} type={:?} from={} cost={:.3}ms (non-A/AAAA response)",
-                    clean_domain, qtype, src, elapsed_ms
-                );
+                Some(ResponseCode::NXDomain) => {
+                    debug!(
+                        "[DONE] {} type={:?} from={} cost={:.3}ms (NXDOMAIN)",
+                        clean_domain, qtype, src, elapsed_ms
+                    );
+                }
+                _ => {
+                    warn!(
+                        "[DONE] {} type={:?} from={} cost={:.3}ms (no answer, rcode={:?})",
+                        clean_domain, qtype, src, elapsed_ms, rcode
+                    );
+                }
             }
         }
     }
@@ -1367,14 +1377,14 @@ impl DnsServer {
         query: &Message,
         upstreams: &[SocketAddr],
         client: &SocketAddr,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<u8>> {
         let data = self
             .race_upstreams_or_servfail(request, query, upstreams)
             .await;
 
         self.socket.send_to(&data, client).await?;
 
-        Ok(())
+        Ok(data)
     }
 
     pub fn is_domestic_country_ip(&self, ip: IpAddr) -> bool {
@@ -1939,12 +1949,22 @@ mod tests {
                 Some(BloomDomainChecker::new(&["gfw.example".to_string()], 0.001).unwrap());
         }
 
+        // gfw_checker 是布隆过滤器（有误判概率），对照组域名需先确认不被布隆误判，
+        // 否则约 1% 概率 plain.example 会误判走国外导致本测试随机失败
+        let plain_name = {
+            let gfw = server.gfw_checker.as_ref().unwrap();
+            (0..10_000)
+                .map(|i| format!("plain-{i}.example"))
+                .find(|candidate| !gfw.check(candidate))
+                .expect("10,000 个候选里至少有一个不被布隆误判")
+        };
+
         for (name, expected_hits) in [
             ("special.example", (0, 0, 1)),
             ("domestic.example", (1, 0, 0)),
             ("foreign.example", (0, 1, 0)),
             ("gfw.example", (0, 1, 0)),
-            ("plain.example", (1, 0, 0)),
+            (plain_name.as_str(), (1, 0, 0)),
         ] {
             let before = (
                 domestic_hits.load(Ordering::SeqCst),
@@ -1960,6 +1980,157 @@ mod tests {
             );
             assert_eq!(after, expected_hits, "{name} 走向了错误的上游");
         }
+    }
+
+    /// 捕获 tracing 输出的共享内存 sink；每次事件用独立缓冲，flush 时整行原子写入。
+    /// 不能直接让每次 write() 加锁写共享 Vec：`write_fmt` 一条事件分多次 write，并行线程会插进中间拆散行。
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct LogEventWriter {
+        sink: LogBuffer,
+        buf: Vec<u8>,
+    }
+
+    impl std::io::Write for LogEventWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.buf.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if !self.buf.is_empty() {
+                self.sink.0.lock().unwrap().extend_from_slice(&self.buf);
+                self.buf.clear();
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for LogEventWriter {
+        fn drop(&mut self) {
+            let _ = std::io::Write::flush(self);
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogEventWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogEventWriter {
+                sink: self.clone(),
+                buf: Vec::new(),
+            }
+        }
+    }
+
+    /// 进程内共享一个全局测试订阅者，**只初始化一次**（用 `set_global_default`，不反复 `set_default`）。
+    /// 原因：`set_default` 及 `DefaultGuard` drop 会全局重建 tracing 的 callsite interest 缓存，
+    /// 而并行的其他测试线程在无订阅者上下文里调用 `debug!` 会把对应 callsite 缓存成 `never`，
+    /// 导致测试线程后续日志被宏直接短路（实测全套并行时丢行率约 10%~40%）。
+    /// 全局订阅者只装一次则缓存只建一次不再变；各测试用唯一域名过滤属于自己的日志行。
+    fn global_test_logs() -> &'static LogBuffer {
+        static GLOBAL_LOGS: std::sync::OnceLock<LogBuffer> = std::sync::OnceLock::new();
+        GLOBAL_LOGS.get_or_init(|| {
+            let logs = LogBuffer::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_ansi(false)
+                .without_time()
+                .with_target(false)
+                .with_writer(logs.clone())
+                .finish();
+            tracing::dispatcher::set_global_default(subscriber.into())
+                .expect("测试进程内只允许初始化一次全局 tracing 订阅者");
+            logs
+        })
+    }
+
+    fn unique_log_domain(prefix: &str) -> String {
+        format!(
+            "{prefix}-{}.example",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )
+    }
+
+    fn logs_for_domain(domain: &str) -> String {
+        let raw = global_test_logs().0.lock().unwrap();
+        String::from_utf8_lossy(&raw)
+            .lines()
+            .filter(|line| line.contains(domain))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn test_non_address_send_failure_logs_warn() {
+        let domain = unique_log_domain("mx-fail");
+        global_test_logs();
+        let (domestic, _) = spawn_echo_upstream().await;
+        let server = test_server(false, domestic, None, None, None).await;
+
+        let mut query = Message::new();
+        query.set_id(0x2222);
+        query.add_query(Query::query(
+            Name::from_ascii(&domain).unwrap(),
+            RecordType::TXT,
+        ));
+        let request = query.to_vec().unwrap();
+
+        // test_server 监听 IPv4 socket，向 IPv6 地址 send_to 会立即返回地址族错误
+        let unreachable_client: SocketAddr = "[::1]:12345".parse().unwrap();
+        server.handle_request(request, unreachable_client).await;
+
+        let text = logs_for_domain(&domain);
+        assert!(
+            text.contains("WARN") && text.contains("send response failed"),
+            "向客户端回包失败必须打 WARN 日志，实际日志:\n{text}"
+        );
+        assert!(
+            text.contains(&unreachable_client.to_string()),
+            "失败日志应包含目标客户端地址，实际日志:\n{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_non_address_done_log_reports_rcode() {
+        let domain = unique_log_domain("txt-ok");
+        global_test_logs();
+        let (domestic, _) = spawn_echo_upstream().await;
+        let server = test_server(false, domestic, None, None, None).await;
+
+        let mut query = Message::new();
+        query.set_id(0x3333);
+        query.add_query(Query::query(
+            Name::from_ascii(&domain).unwrap(),
+            RecordType::TXT,
+        ));
+        let request = query.to_vec().unwrap();
+
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let src = client.local_addr().unwrap();
+        server.handle_request(request, src).await;
+
+        let mut buf = [0u8; 4096];
+        let (len, _) = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+            .await
+            .expect("非地址查询应收到应答")
+            .unwrap();
+        let resp = Message::from_vec(&buf[..len]).unwrap();
+        assert_eq!(resp.response_code(), ResponseCode::NoError);
+
+        let text = logs_for_domain(&domain);
+        assert!(
+            text.contains("[DONE]") && text.contains("rcode=Some(NoError)"),
+            "[DONE] 日志应打印真实 rcode，实际日志:\n{text}"
+        );
+        assert!(
+            !text.contains("non-A/AAAA response") && !text.contains("WARN"),
+            "成功路径不应再打 non-A/AAAA response 或 WARN，实际日志:\n{text}"
+        );
     }
 
     #[tokio::test]
