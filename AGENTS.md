@@ -61,7 +61,7 @@ OpenWrt MIPS 目标交叉编译使用 `cross`（见 `Cross.toml`），日常开�
 | `domain_utils.rs` | 域名规范化（`canonical_domain`）、后缀匹配、强制列表检查 |
 | `pollution.rs` | DNS 污染检测：GFW IPv6 特征（2001::、Facebook 2a03:2880）、自定义 IP 列表、原始包 IP 提取 |
 | `gfwlist.rs` | GFWList Base64 解码 → 布隆过滤器域名检查 |
-| `adblock.rs` | AdBlock Plus 规则解码 → 布隆过滤器 + 精确集合双重检查 |
+| `adblock.rs` | AdBlock Plus 规则解码 → HashSet 精确集合匹配（无布隆；`adblock_fp_rate` 仅作旧配置兼容保留） |
 | `mark_sites.rs` | nftables 自动标记：已解析 IP 通过 `/usr/sbin/nft` CLI 添加到 nft set |
 | `task_guard.rs` | 任务生命周期管理，CancellationToken，带超时的优雅关闭 |
 | `config.rs` | TOML 配置结构体，校验规则 |

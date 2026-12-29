@@ -94,6 +94,8 @@ pub struct Config {
 
     // AdBlock
     pub adblock_path: Option<String>,
+    /// 兼容保留：AdblockChecker 已改为纯精确集合匹配，该值不再使用；
+    /// 保留解析与范围校验是为了让 OpenWrt init/UCI 生成的旧 TOML 继续无告警加载
     pub adblock_fp_rate: Option<f64>,
 
     #[serde(default = "default_domestic_countries")]
